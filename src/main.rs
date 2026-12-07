@@ -958,7 +958,8 @@ mod ui_tests {
             App::from_settings(
                 settings,
                 config::Secrets {
-                    qwen: "synthetic-only".into()
+                    qwen: "synthetic-only".into(),
+                    ..Default::default()
                 }
             )
             .wizard
@@ -970,7 +971,8 @@ mod ui_tests {
             App::from_settings(
                 legacy,
                 config::Secrets {
-                    qwen: "synthetic-only".into()
+                    qwen: "synthetic-only".into(),
+                    ..Default::default()
                 }
             )
             .wizard,

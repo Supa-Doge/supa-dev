@@ -1,0 +1,91 @@
+{
+  "default": "huihui-qwen3.8-27b",
+  "identifier": "local-coder",
+  "baseUrl": "http://127.0.0.1:1234/v1",
+  "editorContextLength": 16384,
+  "taskContextLengths": [65536, 131072],
+  "gpuOffload": "auto",
+  "flashAttention": true,
+  "kvCache": "q8_0",
+  "parallelRequests": 1,
+  "evalBatchSize": 128,
+  "vramReserveMiB": 1536,
+  "computeBudgetMiB": 1024,
+  "downloadWorkers": 24,
+  "models": [
+    {
+      "id": "qwen4-35b-a3b-mix33",
+      "title": "Qwen4-35B-A3B abliterated · Mix-33G",
+      "note": "Основной вариант. Закрытый репозиторий: нужен HF-токен и принятые условия модели.",
+      "repository": "orcarouter/Qwen4-35B-A3B-abliterated-GGUF",
+      "sourceRepository": "Qwen/Qwen4-35B-A3B",
+      "revision": "b2a21ecd9c38ee6ce71a56015c21cadd74d0a40a",
+      "filename": "Qwen4-35B-A3B-abliterated-Mix-33G.gguf",
+      "sizeBytes": 33102024960,
+      "sha256": null,
+      "gated": true,
+      "residentBytes": 21602024960,
+      "residentSource": "sizeBytes minus the 11.5 GB n-gram table kept on disk (model card); authors report 22.5 GB GPU memory at 32K context",
+      "kvBytesPerToken": 12608,
+      "kvSource": "Qwen/Qwen4-35B-A3B config.json: (10 full_attention + 1 MTP) layers x 2 KV heads x 256 head_dim x K+V at q8_0 (34/32 B) + indexer keys 10 x 1 x 128 / 4 at f16",
+      "expertLayers": 40,
+      "lazyTables": true,
+      "vision": false,
+      "thinking": true,
+      "minLlamaCppBuild": 12969,
+      "mtpDepth": 2,
+      "sampling": {
+        "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0},
+        "nonThinking": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0, "presence_penalty": 1.5}
+      }
+    },
+    {
+      "id": "qwen4-35b-a3b-mix31",
+      "title": "Qwen4-35B-A3B abliterated · Mix-31G",
+      "note": "Для малой памяти. Авторы отмечают деградацию длинных рассуждений и математики.",
+      "repository": "orcarouter/Qwen4-35B-A3B-abliterated-GGUF",
+      "sourceRepository": "Qwen/Qwen4-35B-A3B",
+      "revision": "b2a21ecd9c38ee6ce71a56015c21cadd74d0a40a",
+      "filename": "Qwen4-35B-A3B-abliterated-Mix-31G.gguf",
+      "sizeBytes": 30881001728,
+      "sha256": null,
+      "gated": true,
+      "residentBytes": 19381001728,
+      "residentSource": "sizeBytes minus the 11.5 GB n-gram table kept on disk (model card); authors report 20.4 GB GPU memory at 32K context",
+      "kvBytesPerToken": 12608,
+      "kvSource": "Qwen/Qwen4-35B-A3B config.json: (10 full_attention + 1 MTP) layers x 2 KV heads x 256 head_dim x K+V at q8_0 (34/32 B) + indexer keys 10 x 1 x 128 / 4 at f16",
+      "expertLayers": 40,
+      "lazyTables": true,
+      "vision": false,
+      "thinking": true,
+      "minLlamaCppBuild": 12969,
+      "mtpDepth": 2,
+      "sampling": {
+        "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0},
+        "nonThinking": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0, "presence_penalty": 1.5}
+      }
+    },
+    {
+      "id": "huihui-qwen3.8-27b",
+      "title": "Huihui Qwen3.8 27B abliterated · Q4_K",
+      "note": "Открытый репозиторий, меньше места на диске.",
+      "repository": "huihui-ai/Huihui-Qwen3.8-27B-abliterated-GGUF",
+      "sourceRepository": "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
+      "revision": "c4b90228246aef7ecc6cb2be9d80575a911a0f3a",
+      "filename": "Huihui-Qwen3.8-27B-abliterated-Q4_K.gguf",
+      "sizeBytes": 16810714400,
+      "sha256": "6c2c13cef89238c3604d756b07b3ef5fafebbd61095feb8553ff449c95e4c1c6",
+      "gated": false,
+      "residentBytes": 16810714400,
+      "kvBytesPerToken": 34816,
+      "expertLayers": 0,
+      "lazyTables": false,
+      "vision": false,
+      "thinking": true,
+      "sampling": {
+        "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0},
+        "nonThinking": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "min_p": 0, "presence_penalty": 1.5}
+      }
+    }
+  ]
+}

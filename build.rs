@@ -3,7 +3,7 @@ fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let files = [
         "config/gateway.json",
-        "config/local-model.json",
+        "config/local-models.json",
         "components/gateway/server.py",
         "components/lmstudio-client/load-model.bundle.mjs",
         "scripts/runtime.py",

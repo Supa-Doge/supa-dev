@@ -58,6 +58,19 @@ def secrets():
             release(target.data)
     return json.loads(data)
 
+MODES = ('gateway', 'cloud', 'local')
+
+def mode():
+    value = settings().get('mode', 'gateway')
+    return value if value in MODES else 'gateway'
+
+def secret(name):
+    value = secrets().get(name) or ''
+    return value.strip()
+
+def hf_token():
+    return secret('hf') or os.environ.get('HF_TOKEN', '').strip()
+
 def qwen_key():
     value = secrets().get('qwen') or os.environ.get('QWENCLOUD_TOKEN_PLAN_API_KEY')
     if not value:
@@ -69,13 +82,51 @@ def qwen_key():
 def workspace():
     return Path(settings().get('workspace') or Path.home() / 'Desktop/qwen').expanduser().resolve()
 
+def provider():
+    """Active OpenAI-compatible cloud provider. Never contains the key itself."""
+    presets = read(ROOT / 'config/gateway.json')['providers']
+    current = settings()
+    name = current.get('provider', 'qwencloud')
+    if name not in presets:
+        name = 'qwencloud'
+    preset = presets[name]
+    base = (current.get('custom_base_url') or '').strip() if name == 'custom' else preset['baseUrl']
+    model = (current.get('cloud_model') or '').strip() or preset['defaultModel']
+    models = list(preset['models'])
+    if name != 'qwencloud' and models and model not in models:
+        model = preset['defaultModel']
+    if model and model not in models:
+        models.append(model)
+    return {'id': name, 'title': preset['title'], 'baseUrl': base, 'model': model, 'models': models, 'secret': preset['secret']}
+
+def provider_key(selected=None):
+    selected = selected or provider()
+    if selected['secret'] == 'qwen':
+        return qwen_key()
+    value = secret(selected['secret'])
+    if not value:
+        raise RuntimeError(f'Введите ключ провайдера «{selected["title"]}» в Supa Dev и сохраните настройки.')
+    return value
+
 def gateway_config():
     result = read(ROOT / 'config/gateway.json')
     result['port'] = settings().get('gateway_port', 1236)
-    result['cloudModel'] = settings().get('cloud_model', result['cloudModel'])
-    if result['cloudModel'] not in result['cloudModels']:
-        result['cloudModels'].append(result['cloudModel'])
+    selected = provider()
+    result.update(cloudBaseUrl=selected['baseUrl'], cloudModel=selected['model'], cloudModels=selected['models'],
+                  cloudSecret=selected['secret'], provider=selected['id'], mode=mode())
     return result
+
+def local_models():
+    return read(ROOT / 'config/local-models.json')
+
+def selected_model(model_id=None):
+    registry = local_models()
+    wanted = model_id or settings().get('local_model') or registry['default']
+    shared = {key: value for key, value in registry.items() if key not in ('models', 'default')}
+    for model in registry['models']:
+        if model['id'] == wanted:
+            return {**shared, **model}
+    raise RuntimeError(f'Неизвестная локальная модель: {wanted}. Выберите модель в настройках Supa Dev.')
 
 def qwen_programs():
     if WIN:
@@ -119,8 +170,8 @@ def model_directory():
     configured = read(lm_home() / 'settings.json').get('downloadsFolder')
     return Path(configured).expanduser() if configured else lm_home() / 'models'
 
-def model_path():
-    model = read(ROOT / 'config/local-model.json')
+def model_path(model=None):
+    model = model or selected_model()
     return model_directory() / model['repository'] / model['filename']
 
 def environment():

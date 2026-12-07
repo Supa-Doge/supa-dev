@@ -13,6 +13,44 @@
     "glm-5.3"
   ],
   "cloudEnvKey": "QWENCLOUD_TOKEN_PLAN_API_KEY",
+  "cloudSecret": "qwen",
+  "providers": {
+    "qwencloud": {
+      "title": "QwenCloud Token Plan",
+      "baseUrl": "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
+      "defaultModel": "qwen4-max",
+      "models": [
+        "qwen3.8-max",
+        "qwen4-max",
+        "qwen3.7-plus",
+        "qwen3.8-flash",
+        "deepseek-v4-pro-0813",
+        "deepseek-v4.1-flash",
+        "glm-5.3"
+      ],
+      "secret": "qwen",
+      "keyLabel": "QwenCloud · Token Plan API Key",
+      "hint": "Облачный Qwen по тарифу Token Plan."
+    },
+    "kitani": {
+      "title": "Kitani",
+      "baseUrl": "https://api.kitani.ai/v1",
+      "defaultModel": "qwen/qwen4-35b-a3b-uncensored",
+      "models": ["qwen/qwen4-35b-a3b-uncensored"],
+      "secret": "kitani",
+      "keyLabel": "Kitani API Key",
+      "hint": "Запросы обрабатывают сторонние узлы децентрализованной сети: код и промпты проекта видят чужие серверы."
+    },
+    "custom": {
+      "title": "Свой сервер",
+      "baseUrl": "",
+      "defaultModel": "",
+      "models": [],
+      "secret": "custom",
+      "keyLabel": "API-ключ сервера",
+      "hint": "OpenAI-совместимый сервер, например арендованная GPU с LM Studio или llama-server. Нужен HTTPS либо http://127.0.0.1 через SSH-туннель."
+    }
+  },
   "localBaseUrl": "http://127.0.0.1:1234/v1",
   "localModel": "local-coder",
   "contextLength": 16384,
