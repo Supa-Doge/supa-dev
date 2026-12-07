@@ -281,6 +281,8 @@ class RuntimeTests(unittest.TestCase):
         downloader.download()
         self.assertEqual(len(requests),1)
         target.write_bytes(b'x'*len(body))
+        # Coarse Linux mtime can repeat within one tick; a real later edit moves it.
+        os.utime(target, ns=(target.stat().st_atime_ns, target.stat().st_mtime_ns + 10**9))
         with self.assertRaisesRegex(RuntimeError,'контрольная сумма'): downloader.download()
         self.assertEqual(target.read_bytes(),b'x'*len(body))
 
