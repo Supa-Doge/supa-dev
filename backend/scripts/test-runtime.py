@@ -5,10 +5,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import io
 import json
+import os
 import subprocess
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch, Mock
 import urllib.request
@@ -23,6 +25,8 @@ def module(name, filename):
 launcher = module('launcher_test', 'qwen-work.py')
 manager = module('manager_test', 'manage.py')
 downloader = module('downloader_test', 'download-model.py')
+REGISTRY = runtime.local_models()
+KEYS = {'qwen': 'SYNTHETIC-QWEN-KEY-41f0', 'kitani': 'SYNTHETIC-KITANI-KEY-9c2e', 'hf': 'hf_SYNTHETIC_TOKEN_77ab'}
 
 class RuntimeTests(unittest.TestCase):
     def setUp(self):
@@ -41,10 +45,27 @@ class RuntimeTests(unittest.TestCase):
         runtime.save(self.home / 'config.json', {'workspace':str(self.home/'work'), 'cloud_model':'cloud-a', 'gateway_port':45678})
         gateway = copy.deepcopy(launcher.GATEWAY)
         gateway.update(cloudModels=['cloud-a','cloud-b'],cloudModel='cloud-a',port=45678)
+        gateway['providers']['qwencloud'].update(models=['cloud-a','cloud-b'],defaultModel='cloud-a')
         runtime.save(self.backend/'config/gateway.json',gateway)
+        runtime.save(self.backend/'config/local-models.json',REGISTRY)
         replace = patch.object(launcher,'GATEWAY',gateway)
         replace.start()
         self.addCleanup(replace.stop)
+
+    def settings(self, **values):
+        runtime.save(self.home/'config.json', {**runtime.settings(), **values})
+
+    def synthetic_model(self, **fields):
+        model = {**REGISTRY['models'][-1], 'id':'synthetic', 'title':'Synthetic', 'repository':'test/model',
+                 'filename':'synthetic.gguf', 'sizeBytes':4, 'sha256':'ab'*32, **fields}
+        runtime.save(self.backend/'config/local-models.json', {**REGISTRY, 'default':'synthetic', 'models':[model]})
+        home = patch.object(runtime,'lm_home',return_value=self.home/'lm')  # never the real LM Studio folder
+        home.start()
+        self.addCleanup(home.stop)
+        path = runtime.model_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'gguf')
+        return model
 
     def test_native_model_and_tool_preferences_survive_repeated_configuration(self):
         path = self.home/'qwen-profile/settings.json'
@@ -59,7 +80,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(after['model']['name'],'cloud-b')
         self.assertEqual(after['tools'],{'allowed':['*']})
         self.assertEqual(after['mcpServers'],configured['mcpServers'])
-        launcher.GATEWAY['cloudModel']='cloud-c'
+        self.settings(cloud_model='cloud-c')
         launcher.configure()
         self.assertEqual(runtime.read(path)['model']['name'],'cloud-c')
 
@@ -149,43 +170,214 @@ class RuntimeTests(unittest.TestCase):
         args=['--resume','some-session','--model','custom-cloud','--approval-mode=default','--include-directories','../other']
         self.assertEqual(launcher.qwen_command(('', '', 'node','cli'),{},self.home,args),['node','--expose-gc','cli',*args])
 
+    def test_configure_writes_each_mode_without_real_keys(self):
+        path, base = self.home/'qwen-profile/settings.json', launcher.GATEWAY_URL + '/v1'
+        own = {'id':'own-server', 'baseUrl':'https://example.invalid/v1'}
+        runtime.save(path, {'modelProviders':{'openai':[own]}})
+        def configure(**values):
+            self.settings(**values)
+            launcher.configure()
+            profile = runtime.read(path)
+            self.assertEqual(profile['modelProviders']['openai'][0], own)  # other servers' entries stay
+            return profile['modelProviders']['openai'][1:], profile['model']
+        with patch.object(runtime,'secrets',return_value=KEYS):
+            entries, model = configure()
+            self.assertEqual([(e['id'], e['baseUrl'], e['envKey']) for e in entries], [('cloud-a', base, 'OPENAI_API_KEY'), ('cloud-b', base, 'OPENAI_API_KEY')])
+            self.assertEqual(model, {'name':'cloud-a', 'baseUrl':base})
+            entries, model = configure(mode='cloud', provider='kitani')
+            self.assertEqual([(e['id'], e['generationConfig']['contextWindowSize']) for e in entries], [('qwen/qwen4-35b-a3b-uncensored', 1000000)])
+            self.assertEqual(model['name'], 'qwen/qwen4-35b-a3b-uncensored')
+            entries, model = configure(mode='local', local_context=131072)
+            self.assertEqual([(e['id'], e['name'], e['baseUrl'], e['generationConfig']['contextWindowSize']) for e in entries],
+                             [('local-coder', runtime.selected_model()['title'], base, 131072)])
+            self.assertEqual(model['name'], 'local-coder')
+            entries, model = configure(mode='gateway', provider='qwencloud')
+            self.assertEqual((len(entries), model['name']), (2, 'cloud-a'))
+        for written in (path, self.home/'config.json', self.home/'qwen-selection.json', self.backend/'config/gateway.runtime.json'):
+            text = written.read_text('utf-8')
+            for key in KEYS.values():
+                self.assertNotIn(key, text)
+
+    def test_cloud_mode_install_does_not_touch_lm_studio_or_model(self):
+        self.settings(mode='cloud')
+        fake_launcher = Mock()
+        with patch.object(runtime,'provider_key',return_value='synthetic'), patch.object(runtime,'qwen_programs',return_value=('node','cli')), \
+                patch.object(runtime,'lm_program',side_effect=AssertionError('LM Studio is not needed')), \
+                patch.object(manager,'vendor_install',side_effect=AssertionError('nothing to install')), \
+                patch.object(manager,'module',side_effect=[fake_launcher]), patch.object(manager,'status'), patch.object(manager,'emit'):
+            manager.install()
+        fake_launcher.configure.assert_called_once()
+        fake_launcher.ensure_gateway.assert_called_once()
+
+    def test_gated_model_without_hf_token_fails_before_installing(self):
+        self.settings(local_model='qwen4-35b-a3b-mix33')
+        with patch.dict(os.environ,{'HF_TOKEN':''}), patch.object(runtime,'qwen_key',return_value='synthetic'), \
+                patch.object(runtime,'qwen_programs',side_effect=AssertionError('must fail first')), \
+                patch.object(manager,'module',side_effect=AssertionError('must fail first')), patch.object(manager,'emit'):
+            with self.assertRaisesRegex(RuntimeError,'HF-токен'):
+                manager.install()
+
+    def test_model_without_pinned_checksum_is_refused(self):
+        self.settings(local_model='qwen4-35b-a3b-mix33')
+        with patch.object(launcher,'ensure_server',side_effect=AssertionError('must not start')):
+            with self.assertRaisesRegex(RuntimeError,'Контрольная сумма'):
+                launcher.ensure_model(context=65536, role='task')
+
+    def test_loader_arguments_weekly_engine_update_and_readable_errors(self):
+        self.synthetic_model(minLlamaCppBuild=12969)
+        calls, loader_error = [], ''
+        def run(args, timeout=300, **_):
+            calls.append([str(arg) for arg in args])
+            update = args[1:3] == ['runtime','update']
+            return Mock(returncode=int(update or bool(loader_error)), stdout='', stderr='offline' if update else loader_error)
+        with patch.object(launcher,'ensure_server'), patch.object(runtime,'lm_program',return_value='lms'), \
+                patch.object(runtime,'qwen_programs',return_value=('node','cli')), patch.object(runtime,'run',side_effect=run), \
+                patch('sys.stderr',new_callable=io.StringIO) as stderr:
+            launcher.ensure_model(context=65536, role='task')
+            launcher.ensure_model(('lms','','node','cli'), {}, 16384)  # an older gateway's positional call
+            runtime.save(runtime.HOME/'llama-cpp-update.json', {'synthetic': time.time() - 8 * 86400})
+            launcher.ensure_model()
+            loader_error = 'trace line\nНе хватает видеопамяти для модели.\n'
+            with self.assertRaisesRegex(RuntimeError,'^Не удалось загрузить локальную модель: Не хватает видеопамяти для модели.$'):
+                launcher.ensure_model()
+        self.assertEqual([call for call in calls if call[1:3] == ['runtime','update']], [['lms','runtime','update','llama.cpp','-y']] * 2)
+        loads = [call[2:] for call in calls if call[0] == 'node']
+        self.assertEqual(loads[:3], [['--role','task','--context','65536','--model','synthetic'],
+                                     ['--role','editor','--context','16384','--model','synthetic'],
+                                     ['--role','editor','--context','16384','--model','synthetic']])
+        self.assertIn('offline', stderr.getvalue())
+
+    def test_status_reports_model_state_without_starting_lm_studio(self):
+        self.synthetic_model()
+        daemon, commands = 'not-running', []
+        def run(args, timeout=300, **_):
+            commands.append(args[1])
+            return Mock(stdout=json.dumps({'status':daemon} if args[1] == 'daemon' else [{'identifier':'local-coder'}]))
+        runtime.save(self.backend/'output/model-load.json', {'modelId':'synthetic', 'cpuExpertLayers':20, 'expertLayers':40})
+        with patch.object(runtime,'lm_program',return_value='lms'), patch.object(runtime,'run',side_effect=run), \
+                patch.object(manager,'module',side_effect=OSError('no gateway')), patch.object(manager,'emit'):
+            model = manager.status()['model']
+            self.assertEqual((model['state'], model['needed'], model['cpuExpertLayers'], model['expertLayers']), ('downloaded', True, 20, 40))
+            self.assertEqual(commands, ['daemon'])  # never `lms ps`, which could start the daemon
+            daemon = 'running'
+            self.settings(mode='cloud')
+            result = manager.status()
+            self.assertEqual((result['model']['state'], result['model']['needed'], result['mode']), ('loaded', False, {'value':'cloud'}))
+            self.synthetic_model(sha256=None)
+            self.assertEqual(manager.status()['model']['state'], 'unavailable')
+
     def test_resumable_model_download_hash_and_existing_file_reuse(self):
         body=b'synthetic gguf bytes\x00' * 256
-        digest=hashlib.sha256(body).hexdigest()
-        model={'repository':'test/model','revision':'fixed','filename':'synthetic.gguf','sizeBytes':len(body),'sha256':digest}
-        runtime.save(self.backend/'config/local-model.json',model)
+        digest=self.download_registry(body)['sha256']
         pieces=self.home/'downloads'/digest
         pieces.mkdir(parents=True)
         (pieces/'00000.part').write_bytes(body[:13])
         requests=[]
+        self.use_hub(self.serve(self.range_handler(body,requests)))
+        target=downloader.download()
+        self.assertEqual(target.read_bytes(),body)
+        self.assertEqual(requests,[(13,len(body)-1,None)])
+        self.assertFalse(list(pieces.glob('*.part')))
+        downloader.download()
+        self.assertEqual(len(requests),1)
+        target.write_bytes(b'x'*len(body))
+        with self.assertRaisesRegex(RuntimeError,'контрольная сумма'): downloader.download()
+        self.assertEqual(target.read_bytes(),b'x'*len(body))
+
+    def download_registry(self, body, **fields):
+        model={'id':'synthetic','title':'Synthetic','repository':'test/model','revision':'fixed','filename':'synthetic.gguf',
+               'sizeBytes':len(body),'sha256':hashlib.sha256(body).hexdigest(),'gated':False,**fields}
+        runtime.save(self.backend/'config/local-models.json',{'default':'synthetic','identifier':'local-coder','models':[model]})
+        return model
+
+    def serve(self, handler):
+        server=ThreadingHTTPServer(('127.0.0.1',0),handler)
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f'http://127.0.0.1:{server.server_port}'
+
+    def use_hub(self, url, token=''):
+        # Loopback stands in for huggingface.co; system proxies are bypassed.
+        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),downloader.SameOriginAuth)
+        for target,key,value in [(downloader,'HF',url),(downloader,'opener',opener),(runtime,'hf_token',Mock(return_value=token))]:
+            patcher=patch.object(target,key,value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def range_handler(self, body, requests):
         class Handler(BaseHTTPRequestHandler):
             def log_message(self,*args): pass
             def do_GET(self):
                 start,end=map(int,self.headers['Range'].removeprefix('bytes=').split('-'))
-                requests.append((start,end))
+                requests.append((start,end,self.headers['Authorization']))
                 self.send_response(206)
                 self.send_header('Content-Range',f'bytes {start}-{end}/{len(body)}')
                 self.end_headers()
                 self.wfile.write(body[start:end+1])
-        server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
-        worker=threading.Thread(target=server.serve_forever,daemon=True)
-        worker.start()
-        real_open=urllib.request.build_opener(urllib.request.ProxyHandler({})).open
-        def local_open(request,timeout):
-            return real_open(urllib.request.Request(f'http://127.0.0.1:{server.server_port}/model',headers=dict(request.header_items())),timeout=timeout)
-        try:
-            with patch.object(urllib.request,'urlopen',side_effect=local_open):
-                target=downloader.download()
-                self.assertEqual(target.read_bytes(),body)
-                self.assertEqual(requests,[(13,len(body)-1)])
-                self.assertFalse(list(pieces.glob('*.part')))
-                downloader.download()
-                self.assertEqual(len(requests),1)
-        finally:
-            server.shutdown()
-            server.server_close()
-        target.write_bytes(b'x'*len(body))
-        with self.assertRaisesRegex(RuntimeError,'контрольная сумма'): downloader.download()
-        self.assertEqual(target.read_bytes(),b'x'*len(body))
+        return Handler
+
+    def test_model_download_access_errors_are_clear_and_not_retried(self):
+        self.download_registry(b'gated'*100,gated=True)
+        for code,message in [(401,'Нужен токен Hugging Face для модели Synthetic'),(403,'примите условия на странице https://huggingface.co/test/model')]:
+            requests=[]
+            class Handler(BaseHTTPRequestHandler):
+                def log_message(self,*args): pass
+                def do_GET(self):
+                    requests.append(self.headers['Authorization'])
+                    self.send_response(code)
+                    self.end_headers()
+            self.use_hub(self.serve(Handler),token='secret')
+            with self.assertRaisesRegex(RuntimeError,message): downloader.download()
+            self.assertEqual(requests,['Bearer secret'])
+
+    def test_model_download_token_is_dropped_after_cross_host_redirect(self):
+        body=b'cdn bytes'*100
+        self.download_registry(body,gated=True)
+        hub,cdn_requests=[],[]
+        cdn=self.serve(self.range_handler(body,cdn_requests))
+        class Redirect(BaseHTTPRequestHandler):
+            def log_message(self,*args): pass
+            def do_GET(self):
+                hub.append(self.headers['Authorization'])
+                self.send_response(302)
+                self.send_header('Location',cdn+'/signed')
+                self.end_headers()
+        self.use_hub(self.serve(Redirect),token='secret')
+        self.assertEqual(downloader.download().read_bytes(),body)
+        self.assertEqual(hub,['Bearer secret'])
+        self.assertEqual(cdn_requests,[(0,len(body)-1,None)])
+
+    def test_model_without_pinned_checksum_is_refused(self):
+        self.download_registry(b'unpinned',sha256=None)
+        with self.assertRaisesRegex(RuntimeError,'не закреплена'): downloader.download()
+        self.assertFalse((self.home/'downloads').exists())
+
+    def test_model_download_assembles_in_place_and_resumes_staged_file(self):
+        body=bytes(range(256))*21  # five 1 KiB chunks and a short last one
+        digest=self.download_registry(body)['sha256']
+        pieces=self.home/'downloads'/digest
+        requests=[]
+        self.use_hub(self.serve(self.range_handler(body,requests)))
+        chunk=patch.object(downloader,'CHUNK',1024)
+        chunk.start()
+        self.addCleanup(chunk.stop)
+        disk=Mock(free=len(body)+1023)
+        with patch.object(downloader.shutil,'disk_usage',return_value=disk):
+            with self.assertRaisesRegex(RuntimeError,'Недостаточно места'): downloader.download()
+            disk.free+=1  # final size plus one chunk, never a second full copy
+            target=downloader.download()
+        self.assertEqual(target.read_bytes(),body)
+        self.assertEqual(len(requests),6)
+        self.assertFalse(list(pieces.glob('*.part')))
+        # Interrupted mid-append of chunk 1 (chunk 0 part not yet deleted) while chunk 2 was half downloaded.
+        target.unlink()
+        target.with_name(target.name+'.download').write_bytes(body[:1536])
+        (pieces/'00000.part').write_bytes(body[:1024])
+        (pieces/'00002.part').write_bytes(body[2048:2100])
+        requests.clear()
+        self.assertEqual(downloader.download().read_bytes(),body)
+        self.assertEqual(sorted(requests),[(1024,2047,None),(2100,3071,None),(3072,4095,None),(4096,5119,None),(5120,5375,None)])
+        self.assertFalse(list(pieces.glob('*.part')))
 
 if __name__=='__main__': unittest.main(verbosity=2)

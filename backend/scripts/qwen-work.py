@@ -1,7 +1,7 @@
-"""Native Qwen Code launcher. All task execution stays in the cloud."""
+"""Native Qwen Code launcher for the gateway, cloud and local modes."""
 import argparse
 import hashlib
-import importlib.util
+import importlib
 import json
 import os
 from pathlib import Path
@@ -14,6 +14,9 @@ import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runtime
+if not hasattr(runtime, 'selected_model'):
+    # An older, still-active gateway imports this file after an app update with its previous runtime in memory.
+    importlib.reload(runtime)
 
 ROOT = runtime.ROOT
 GATEWAY = runtime.gateway_config()
@@ -37,16 +40,24 @@ def configure():
     else:
         config = read(Path.home() / '.qwen/settings.json')
         config.pop('env', None)
+    mode, cloud, base = runtime.mode(), runtime.provider(), GATEWAY_URL + '/v1'
+    model, names = (GATEWAY['localModel'], [GATEWAY['localModel']]) if mode == 'local' else (cloud['model'], cloud['models'])
     providers = config.setdefault('modelProviders', {}).setdefault('openai', [])
+    # Drop this gateway's entries of another mode or provider; entries of other servers stay.
+    providers[:] = [item for item in providers if item.get('baseUrl') != base or item.get('id') in names]
     by_id = {item.get('id'): item for item in providers}
-    for model in GATEWAY['cloudModels']:
-        if model not in by_id:
-            item = {'id': model, 'name': model, 'generationConfig': {'contextWindowSize': 1000000}}
+    for name in names:
+        if name not in by_id:
+            item = {'id': name, 'name': name, 'generationConfig': {'contextWindowSize': 1000000}}
             providers.append(item)
         else:
-            item = by_id[model]
-        item.update(baseUrl=GATEWAY_URL + '/v1', envKey='OPENAI_API_KEY')
-    selected = {'model': GATEWAY['cloudModel'], 'baseUrl': GATEWAY_URL + '/v1'}
+            item = by_id[name]
+        # The session token is the only credential Qwen Code gets; real keys stay in the gateway.
+        item.update(baseUrl=base, envKey='OPENAI_API_KEY')
+    if mode == 'local':
+        item['name'] = runtime.selected_model()['title']
+        item.setdefault('generationConfig', {})['contextWindowSize'] = runtime.settings().get('local_context', 65536)
+    selected = {'mode': mode, 'provider': cloud['id'], 'model': model, 'baseUrl': base}
     # Apply the desktop selection only when it changes. Native /model choices persist.
     stamp = runtime.HOME / 'qwen-selection.json'
     if read(stamp) != selected or not config.get('model', {}).get('name'):
@@ -126,20 +137,44 @@ def ensure_server(paths=None, env=None):
     if result.returncode and 'already' not in (result.stdout + result.stderr).lower():
         raise RuntimeError('Не удалось запустить локальный API LM Studio: ' + result.stderr[-500:])
 
-def ensure_model(paths=None, env=None, context=16384):
-    # An older, still-active gateway may import this file after an app update while
-    # retaining its previous runtime module in memory. Use the existing read API.
+def update_engine(model):
+    """The model needs a recent llama.cpp; refresh it at most once a week. Failures never block loading."""
+    stamp = runtime.HOME / 'llama-cpp-update.json'
+    checked = read(stamp)
+    if time.time() - checked.get(model['id'], 0) < 7 * 86400:
+        return
+    save(stamp, {**checked, model['id']: time.time()})
+    try:
+        result = runtime.run([runtime.lm_program(), 'runtime', 'update', 'llama.cpp', '-y'], timeout=900)
+        detail = '' if result.returncode == 0 else (result.stderr.strip() or result.stdout.strip())[-300:]
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        detail = str(error)
+    if detail:
+        print('Supa Dev: не удалось обновить движок llama.cpp в LM Studio: ' + detail, file=sys.stderr, flush=True)
+
+def ensure_model(paths=None, env=None, context=None, role='editor'):
+    # Positional paths/env/context stay for an older gateway that calls ensure_model(programs, env, context).
     if runtime.read(runtime.HOME / 'local-editor.json').get('enabled', True) is False:
-        raise RuntimeError('Локальный редактор остановлен в Supa Dev.')
-    ensure_server()
-    model = read(ROOT / 'config/local-model.json')
-    path = runtime.model_path()
+        raise RuntimeError('Локальная модель остановлена в Supa Dev. Включите её на главном экране.')
+    model = runtime.selected_model()
+    if model['sha256'] is None:
+        raise RuntimeError(f'Контрольная сумма модели «{model["title"]}» ещё не закреплена в этой сборке: ждём доступа '
+                           'к закрытому репозиторию Hugging Face. Выберите другую локальную модель в настройках.')
+    path = runtime.model_path(model)
     if not path.is_file() or path.stat().st_size != model['sizeBytes']:
         raise RuntimeError('Локальная модель ещё не скачана. Завершите установку окружения в Supa Dev.')
+    ensure_server()
+    if model.get('minLlamaCppBuild'):
+        update_engine(model)
+    if context is None:
+        context = model['editorContextLength'] if role == 'editor' else runtime.settings().get('local_context', 65536)
     node, _ = runtime.qwen_programs()
-    result = runtime.run([node, ROOT / 'components/lmstudio-client/load-model.bundle.mjs', str(context)], timeout=300)
+    result = runtime.run([node, ROOT / 'components/lmstudio-client/load-model.bundle.mjs',
+                          '--role', role, '--context', str(context), '--model', model['id']], timeout=600)
     if result.returncode:
-        raise RuntimeError('Не удалось подготовить редактор промпта. См. журнал загрузки модели в Supa Dev.')
+        # The loader ends with one human-readable line.
+        lines = [line.strip() for line in result.stderr.splitlines() if line.strip()]
+        raise RuntimeError('Не удалось загрузить локальную модель: ' + (lines[-1] if lines else 'см. журнал загрузки модели.'))
 
 def release_model():
     # Status is read-only. Do not use a CLI command that starts a stopped daemon implicitly.
@@ -186,34 +221,59 @@ def main():
     if options.status:
         print(json.dumps(gateway_request('/health'), indent=2))
         return 0
-    runtime.qwen_key()
+    mode, cloud = runtime.mode(), runtime.provider()
+    if mode != 'local':
+        runtime.provider_key(cloud)
     key = ensure_gateway()
     if options.gateway_only:
         print(GATEWAY_URL)
         return 0
     project = project_path(options.project)
-    session = gateway_request('/admin/sessions', key, {'project': str(project)})
-    env = environment()
-    env['OPENAI_API_KEY'] = session['token']
-    if runtime.settings().get('yolo', True) and not any(arg == '--yolo' or arg.startswith('--approval-mode') for arg in args):
-        args.insert(0, '--approval-mode=yolo')
-    node, cli = runtime.qwen_programs()
-    print(f'Supa Dev: облако {GATEWAY["cloudModel"]}; локальная модель редактирует только отклонённые промпты.', flush=True)
-    process = subprocess.Popen([node, '--expose-gc', cli, *args], cwd=project, env=env)
-    repairs = 0
-    while process.poll() is None:
+    local = None
+    if mode == 'local':
+        model, context = runtime.selected_model(), runtime.settings().get('local_context', 65536)
+        local = {'model': model['id'], 'title': model['title'], 'context': context, 'sampling': model['sampling']}
+        print(f'Supa Dev: загрузка локальной модели {model["title"]} (контекст {context})…', flush=True)
+        # Load before registering: the gateway releases the model of a local session silent for 60 s.
+        ensure_model(context=context, role='task')
+    try:
+        session = gateway_request('/admin/sessions', key, {'project': str(project), 'mode': mode, 'provider': cloud, 'local': local})
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(json.load(error).get('error', {}).get('message', str(error))) from error
+    if session.get('mode') != mode:
+        # A gateway that predates modes keeps running while another terminal streams.
+        raise RuntimeError('Шлюз ещё не обновился: завершите активный запрос в другом терминале и повторите запуск.')
+    try:
+        env = environment()
+        env['OPENAI_API_KEY'] = session['token']
+        if runtime.settings().get('yolo', True) and not any(arg == '--yolo' or arg.startswith('--approval-mode') for arg in args):
+            args.insert(0, '--approval-mode=yolo')
+        node, cli = runtime.qwen_programs()
+        where = f'локальная модель {local["title"]}' if local else f'{cloud["title"]}, модель {session["model"]}'
+        note = {'gateway': 'локальная модель редактирует только отклонённые промпты',
+                'cloud': 'напрямую, без локальной правки промптов', 'local': 'задачи выполняются на этом компьютере'}[mode]
+        print(f'Supa Dev: {where}; {note}.', flush=True)
+        process = subprocess.Popen([node, '--expose-gc', cli, *args], cwd=project, env=env)
+        repairs = 0
+        while process.poll() is None:
+            try:
+                # Also the heartbeat that keeps a local session's model loaded.
+                status = gateway_request('/session', session['token'], timeout=2)
+                if status['promptRepairCount'] > repairs:
+                    print('\nHTTP 400: локальная правка контекста, затем повтор в облако.', file=sys.stderr, flush=True)
+                    repairs = status['promptRepairCount']
+            except (OSError, urllib.error.URLError):
+                pass
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                pass
+        return process.returncode
+    finally:
         try:
-            status = gateway_request('/session', session['token'], timeout=2)
-            if status['promptRepairCount'] > repairs:
-                print('\nHTTP 400: локальная правка контекста, затем повтор в облако.', file=sys.stderr, flush=True)
-                repairs = status['promptRepairCount']
-        except (OSError, urllib.error.URLError):
+            gateway_request('/session/end', session['token'], {}, timeout=5)
+        except (OSError, ValueError):
             pass
-        try:
-            process.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            pass
-    return process.returncode
 
 if __name__ == '__main__':
     try:

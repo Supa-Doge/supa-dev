@@ -29,18 +29,44 @@ def installed(check):
     except (OSError, RuntimeError):
         return None
 
+def model_loaded(lms, identifier):
+    # Read-only: never use a CLI command that starts a stopped daemon implicitly.
+    try:
+        if json.loads(runtime.run([lms, 'daemon', 'status', '--json'], timeout=10).stdout).get('status') != 'running':
+            return False
+        loaded = json.loads(runtime.run([lms, 'ps', '--json'], timeout=10).stdout)
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        return False
+    return isinstance(loaded, list) and any(isinstance(item, dict) and item.get('identifier') == identifier for item in loaded)
+
 def status():
     qwen = installed(runtime.qwen_programs)
     lm = installed(runtime.lm_program)
-    model = runtime.read(runtime.ROOT / 'config/local-model.json')
-    path = runtime.model_path()
+    mode = runtime.mode()
+    try:
+        model = runtime.selected_model()
+    except RuntimeError as error:  # a stale model id must not hide the other components
+        model = {**runtime.local_models()['models'][0], 'id': '', 'title': str(error), 'sha256': None, 'identifier': ''}
+    path = runtime.model_path(model)
+    ready = bool(model['id']) and path.is_file() and path.stat().st_size == model['sizeBytes']
+    state = ('unavailable' if model['sha256'] is None else 'missing' if not ready
+             else 'loaded' if lm and model_loaded(lm, model['identifier']) else 'downloaded')
+    entry = {'ready': ready, 'detail': str(path), 'state': state, 'id': model['id'], 'title': model['title'],
+             'sizeBytes': model['sizeBytes'], 'needed': mode != 'cloud'}
+    try:
+        load = runtime.read(runtime.ROOT / 'output/model-load.json')
+    except ValueError:  # the loader may be rewriting it right now
+        load = {}
+    if load.get('modelId') == model['id']:
+        entry.update(cpuExpertLayers=load.get('cpuExpertLayers'), expertLayers=load.get('expertLayers'))
     result = {
         'python': {'ready': True, 'detail': sys.version.split()[0]},
         'qwen': {'ready': bool(qwen), 'detail': str(Path(qwen[1]).parent) if qwen else 'Нужна установка'},
         'lmstudio': {'ready': bool(lm), 'detail': lm or 'Официальный runtime LM Studio / llmster'},
-        'model': {'ready': path.is_file() and path.stat().st_size == model['sizeBytes'], 'detail': str(path)},
+        'model': entry,
         'gateway': {'ready': False, 'detail': f'127.0.0.1:{runtime.gateway_config()["port"]}'},
         'local_editor': {'enabled': runtime.editor_enabled()},
+        'mode': {'value': mode},
     }
     try:
         launcher = module('qwen_launcher', runtime.ROOT / 'scripts/qwen-work.py')
@@ -75,7 +101,14 @@ def vendor_install(url, filename, arguments=()):
         raise RuntimeError(f'Установщик {filename} завершился с ошибкой:\n{detail}\nЖурнал: {log}')
 
 def install():
-    runtime.qwen_key()
+    mode = runtime.mode()
+    if mode != 'local':
+        runtime.provider_key()
+    # The cloud mode needs only Qwen Code and the gateway: no LM Studio, no model download.
+    model = None if mode == 'cloud' else runtime.selected_model()
+    if model and model.get('gated') and not runtime.hf_token():
+        raise RuntimeError(f'Модель «{model["title"]}» в закрытом репозитории Hugging Face. Введите HF-токен в настройках '
+                           'Supa Dev и примите условия модели на её странице Hugging Face.')
     progress('Проверка Qwen Code')
     if not installed(runtime.qwen_programs):
         progress('Установка Qwen Code с официального сервера')
@@ -83,16 +116,17 @@ def install():
         vendor_install(f'https://qwen-code-assets.oss-cn-hangzhou.aliyuncs.com/installation/install-qwen-standalone.{suffix}',
                        f'install-qwen.{suffix}', () if runtime.WIN else ('--method', 'standalone'))
         runtime.qwen_programs()
-    progress('Проверка LM Studio')
-    if not installed(runtime.lm_program):
-        progress('Установка официального LM Studio runtime (llmster)')
-        suffix = 'ps1' if runtime.WIN else 'sh'
-        vendor_install(f'https://lmstudio.ai/install.{suffix}', f'install-lmstudio.{suffix}')
-        runtime.lm_program()
+    if model:
+        progress('Проверка LM Studio')
+        if not installed(runtime.lm_program):
+            progress('Установка официального LM Studio runtime (llmster)')
+            suffix = 'ps1' if runtime.WIN else 'sh'
+            vendor_install(f'https://lmstudio.ai/install.{suffix}', f'install-lmstudio.{suffix}')
+            runtime.lm_program()
     launcher = module('qwen_launcher', runtime.ROOT / 'scripts/qwen-work.py')
-    downloader = module('model_downloader', runtime.ROOT / 'scripts/download-model.py')
-    downloader.download(progress)
-    progress('Настройка облачной модели и шлюза')
+    if model:
+        module('model_downloader', runtime.ROOT / 'scripts/download-model.py').download(progress)
+    progress('Настройка Qwen Code и шлюза')
     launcher.configure()
     launcher.ensure_gateway()
     status()
@@ -102,21 +136,22 @@ def stop_local():
     # Persist the stop before contacting the runtime: an in-flight loader must not reload it.
     runtime.save(runtime.HOME / 'local-editor.json', {'enabled': False})
     status()
-    progress('Остановка и выгрузка локального редактора')
+    progress('Остановка и выгрузка локальной модели')
     module('qwen_launcher', runtime.ROOT / 'scripts/qwen-work.py').release_model()
-    progress('Локальный редактор остановлен. Облачный Qwen продолжает работать.', 1)
+    progress('Локальная модель остановлена и выгружена. Облачные режимы продолжают работать.', 1)
 
 def resume_local():
     runtime.save(runtime.HOME / 'local-editor.json', {'enabled': True})
     status()
-    progress('Редактор включён. Модель загрузится только при необходимости правки.', 1)
+    progress('Локальная модель включена. Она загрузится, только когда понадобится.', 1)
 
 def launch(project):
     folder = Path(project).expanduser().resolve() if project else runtime.workspace()
     if not folder.is_dir():
         raise RuntimeError('Выбранная папка проекта не существует.')
     runtime.qwen_programs()
-    runtime.qwen_key()
+    if runtime.mode() != 'local':
+        runtime.provider_key()
     launcher = module('qwen_launcher', runtime.ROOT / 'scripts/qwen-work.py')
     launcher.configure()
     launcher.ensure_gateway()
