@@ -31,6 +31,9 @@ implementation = module('gateway_server_test', ROOT / 'components/gateway/server
 launcher = module('gateway_launcher_test', ROOT / 'scripts/qwen-work.py')
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 CANARY = 'SYNTHETIC_GATEWAY_CONTENT_DO_NOT_LOG_74fa'
+LOCAL = {'model': 'synthetic-local', 'title': 'Synthetic local', 'context': 65536, 'sampling': {
+    'thinking': {'temperature': 1.0, 'top_p': 0.95, 'top_k': 20},
+    'nonThinking': {'temperature': 0.7, 'top_p': 0.8, 'presence_penalty': 1.5}}}
 
 
 def start(server):
@@ -114,9 +117,11 @@ class GatewayTests(unittest.TestCase):
         self.project = PROJECTS / self._testMethodName
         self.project.mkdir()
         config = copy.deepcopy(launcher.GATEWAY)
-        config.update(cloudBaseUrl=self.cloud.base + '/v1', localBaseUrl=self.local.base + '/v1')
+        # Independent of the developer's own provider settings.
+        config.update(cloudBaseUrl=self.cloud.base + '/v1', localBaseUrl=self.local.base + '/v1', provider='qwencloud',
+                      cloudSecret='qwen', cloudModel='qwen3.7-plus', cloudModels=['qwen3.7-plus', 'qwen4-max', 'qwen3.8-flash'])
         self.gateway = implementation.Gateway(config, self.folder, PROJECTS, self.folder / 'events.jsonl', 'test-control',
-            credential_provider=lambda _: 'synthetic-cloud-key', local_preparer=lambda _: None, gpu_provider=lambda: 3000, allow_test_upstream=True)
+            credential_provider=lambda _: 'synthetic-cloud-key', local_preparer=lambda context, role='editor': None, gpu_provider=lambda: 3000, allow_test_upstream=True)
         self.server = implementation.make_server(self.gateway, port=0)
         self.base = start(self.server)
         self.session = self.gateway.register(self.project)
@@ -130,6 +135,14 @@ class GatewayTests(unittest.TestCase):
     def call(self, body=None, session=None):
         return request(self.base, (session or self.session)['token'], body if body is not None else payload())
 
+    def register(self, mode, **fields):
+        body = {'project': str(self.project), 'mode': mode, 'provider': {
+            'id': 'qwencloud', 'title': 'Synthetic cloud', 'baseUrl': self.cloud.base + '/v1', 'model': 'qwen4-max',
+            'models': ['qwen4-max', 'qwen3.8-flash'], 'secret': 'qwen'}, 'local': LOCAL, **fields}
+        status, _, data = request(self.base, 'test-control', body, '/admin/sessions')
+        self.assertEqual(status, 200, data)
+        return json.loads(data)
+
     def test_cloud_success_stays_primary(self):
         for _ in range(2):
             status, headers, data = self.call()
@@ -142,7 +155,7 @@ class GatewayTests(unittest.TestCase):
 
     def test_editor_released_after_success_and_reprepared_for_next_repair(self):
         calls = []
-        self.gateway.local_preparer = lambda _: calls.append('prepare')
+        self.gateway.local_preparer = lambda context, role='editor': calls.append('prepare')
         self.gateway.local_releaser = lambda: calls.append('release')
         for _ in range(2):
             self.cloud.statuses = [400, 200]
@@ -156,7 +169,7 @@ class GatewayTests(unittest.TestCase):
         self.local.status = 500
         self.assertEqual(self.call()[0], 503)
         self.assertEqual(len(releases), 1)
-        def broken_load(_): raise RuntimeError('partial synthetic load')
+        def broken_load(context, role='editor'): raise RuntimeError('partial synthetic load')
         self.gateway.local_preparer = broken_load
         self.cloud.statuses = [400]
         self.assertEqual(self.call()[0], 503)
@@ -171,7 +184,7 @@ class GatewayTests(unittest.TestCase):
 
     def test_paused_editor_never_reloads_but_cloud_still_works(self):
         self.gateway.editor_enabled = lambda: False
-        def unexpected_load(_): raise AssertionError('paused editor must not load')
+        def unexpected_load(context, role='editor'): raise AssertionError('paused editor must not load')
         self.gateway.local_preparer = unexpected_load
         self.assertEqual(self.call()[0], 200)
         self.cloud.statuses = [400]
@@ -195,17 +208,20 @@ class GatewayTests(unittest.TestCase):
     def test_model_catalog_allows_custom_cloud_models(self):
         status, _, data = request(self.base, self.session['token'], path='/v1/models')
         self.assertEqual(status, 200)
-        self.assertEqual([entry['id'] for entry in json.loads(data)['data']], self.gateway.cloud_models)
+        self.assertEqual([entry['id'] for entry in json.loads(data)['data']], self.gateway.config['cloudModels'])
         body = payload()
         body['model'] = 'not-configured'
         self.assertEqual(self.call(body)[0], 200)
         self.assertEqual(self.cloud.calls[-1]['body']['model'], 'not-configured')
         self.assertEqual(len(self.local.calls), 0)
-        local_session = self.gateway.register(self.project, force_local=True)
+        cloud_session = self.register('cloud')
+        status, _, data = request(self.base, cloud_session['token'], path='/v1/models')
+        self.assertEqual([entry['id'] for entry in json.loads(data)['data']], ['qwen4-max', 'qwen3.8-flash'])
+        local_session = self.register('local')
         status, _, data = request(self.base, local_session['token'], path='/v1/models')
-        self.assertNotIn('local-coder', [entry['id'] for entry in json.loads(data)['data']])
+        self.assertEqual([entry['id'] for entry in json.loads(data)['data']], ['local-coder'])
         body['model'] = 'qwen4-max'
-        self.assertEqual(self.call(body, session=local_session)[1]['X-Qwen-Route'], 'cloud')
+        self.assertEqual(self.call(body, session=cloud_session)[1]['X-Qwen-Route'], 'cloud')
         self.assertEqual(len(self.local.calls), 0)
         self.assertEqual(len(self.cloud.calls), 2)
 
@@ -353,11 +369,11 @@ class GatewayTests(unittest.TestCase):
 
     def test_local_preparation_failure_and_vram_guard(self):
         self.cloud.status = 400
-        def unavailable(_):
+        def unavailable(context, role='editor'):
             raise RuntimeError('synthetic load failure')
         self.gateway.local_preparer = unavailable
         self.assertEqual(self.call()[0], 503)
-        self.gateway.local_preparer = lambda _: None
+        self.gateway.local_preparer = lambda context, role='editor': None
         self.gateway.gpu_provider = lambda: 512
         self.assertEqual(self.call()[0], 503)
         self.assertEqual(len(self.cloud.calls), 2)
@@ -375,7 +391,10 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(len(self.local.calls), 0)
 
     def test_legacy_force_local_and_local_model_selection_cannot_execute_locally(self):
-        session = self.gateway.register(self.project, force_local=True)
+        status, _, data = request(self.base, 'test-control', {'project': str(self.project), 'forceLocal': True}, '/admin/sessions')
+        self.assertEqual(status, 200)
+        session = json.loads(data)
+        self.assertEqual((session['mode'], session['model']), ('gateway', self.gateway.config['cloudModel']))
         self.local.status = 400
         body = payload()
         body['model'] = 'local-coder'
@@ -385,11 +404,17 @@ class GatewayTests(unittest.TestCase):
 
     def test_old_persisted_local_session_migrates_to_cloud(self):
         session = self.gateway.session(self.session['token'])
+        # The shape persisted before modes existed.
         session.update(route='local', reason='local_only_project')
+        del session['mode'], session['provider']
         implementation.atomic_json(self.gateway.state_file, self.gateway.state)
         migrated = implementation.Gateway(self.gateway.config, self.folder, PROJECTS, self.folder / 'events.jsonl', 'test-control',
-            credential_provider=lambda _: 'synthetic-cloud-key', local_preparer=lambda _: None, gpu_provider=lambda: 3000, allow_test_upstream=True)
-        self.assertEqual(migrated.session(self.session['token'])['route'], 'cloud')
+            credential_provider=lambda _: 'synthetic-cloud-key', local_preparer=lambda context, role='editor': None, gpu_provider=lambda: 3000, allow_test_upstream=True)
+        session = migrated.session(self.session['token'])
+        self.assertEqual((session['route'], session['mode']), ('cloud', 'gateway'))
+        self.assertEqual(session['provider']['baseUrl'], self.gateway.config['cloudBaseUrl'])
+        persisted = implementation.read_json(self.gateway.state_file)['sessions'].values()
+        self.assertEqual([value['mode'] for value in persisted], ['gateway'])
 
     def test_project_outside_projects_directory_is_allowed(self):
         outside = TEMP / ('independent-' + uuid.uuid4().hex)
@@ -404,7 +429,7 @@ class GatewayTests(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
         self.gateway = implementation.Gateway(self.gateway.config, self.folder, PROJECTS, self.folder / 'events.jsonl', 'test-control',
-            credential_provider=lambda _: 'synthetic-cloud-key', local_preparer=lambda _: None, gpu_provider=lambda: 3000, allow_test_upstream=True)
+            credential_provider=lambda _: 'synthetic-cloud-key', local_preparer=lambda context, role='editor': None, gpu_provider=lambda: 3000, allow_test_upstream=True)
         self.server = implementation.make_server(self.gateway, port=0)
         self.base = start(self.server)
         for session in (self.session, self.gateway.register(self.project)):
@@ -566,7 +591,7 @@ class GatewayTests(unittest.TestCase):
     def test_invalid_single_edit_is_retried_with_validation_feedback(self):
         self.cloud.statuses = [400, 200]
         preparations = []
-        self.gateway.local_preparer = lambda _: preparations.append(True)
+        self.gateway.local_preparer = lambda context, role='editor': preparations.append(True)
         def rewrite(body):
             source = json.loads(body['messages'][1]['content'])
             if 'validation_feedback' not in source:
@@ -620,6 +645,159 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.call()[0], 400)
         self.assertEqual(len(self.cloud.calls), 1)
         self.assertEqual(len(self.local.calls), 0)
+
+    def test_cloud_mode_passes_400_through_without_local_calls(self):
+        def unexpected(*_args, **_kwargs): raise AssertionError('cloud mode must not load the local model')
+        self.gateway.local_preparer = unexpected
+        providers = []
+        self.gateway.credential_provider = lambda provider: providers.append(provider) or 'synthetic-cloud-key'
+        session = self.register('cloud')
+        self.assertEqual((session['mode'], session['model']), ('cloud', 'qwen4-max'))
+        self.cloud.status = 400
+        body = payload()
+        del body['model']
+        status, headers, data = self.call(body, session=session)
+        self.assertEqual((status, json.loads(data), headers['X-Qwen-Prompt-Repairs']), (400, self.cloud.error, '0'))
+        self.assertEqual(self.cloud.calls[0]['body']['model'], 'qwen4-max')
+        self.assertEqual((len(self.cloud.calls), len(self.local.calls)), (1, 0))
+        self.assertEqual((providers[0]['title'], providers[0]['secret']), ('Synthetic cloud', 'qwen'))
+        self.assertEqual(self.gateway.public_session(self.gateway.session(session['token']))['promptRepairCount'], 0)
+
+    def test_local_mode_runs_tasks_on_local_model_with_session_sampling(self):
+        prepared = []
+        self.gateway.local_preparer = lambda context, role='editor': prepared.append((context, role))
+        session = self.register('local')
+        self.assertEqual((session['mode'], session['route'], session['model']), ('local', 'local', 'local-coder'))
+        status, headers, data = self.call(payload(True), session=session)
+        self.assertEqual((status, headers['X-Qwen-Route']), (200, 'local'))
+        self.assertIn(b'[DONE]', data)
+        sent = self.local.calls[0]['body']
+        self.assertEqual((sent['model'], sent['temperature'], sent['top_k']), ('local-coder', 1.0, 20))
+        self.assertEqual((sent['messages'], sent['tools']), (payload()['messages'], payload()['tools']))
+        self.assertNotIn('reasoning_effort', sent)
+        for disabled in ({'enable_thinking': False}, {'chat_template_kwargs': {'enable_thinking': False}}, {'reasoning_effort': 'none'}):
+            with self.subTest(disabled=disabled):
+                self.assertEqual(self.call({**payload(), **disabled}, session=session)[0], 200)
+                sent = self.local.calls[-1]['body']
+                self.assertEqual((sent['temperature'], sent['presence_penalty'], sent['reasoning_effort']), (0.7, 1.5, 'none'))
+                self.assertNotIn('top_k', sent)
+        self.assertEqual(prepared, [(65536, 'task')])
+        self.assertEqual(len(self.cloud.calls), 0)
+        self.assertNotIn(CANARY, (self.folder / 'events.jsonl').read_text('utf-8'))
+
+    def test_local_mode_rejects_images_and_paused_model_and_never_repairs(self):
+        session = self.register('local')
+        body = payload()
+        body['messages'][0]['content'] = [{'type': 'text', 'text': 'Что на картинке?'},
+                                          {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,c3ludGhldGlj'}}]
+        status, _, data = self.call(body, session=session)
+        self.assertEqual(status, 400)
+        self.assertIn('только с текстом', json.loads(data)['error']['message'])
+        self.local.status = 400
+        status, _, data = self.call(session=session)
+        self.assertEqual((status, json.loads(data)), (400, self.local.error))
+        self.assertEqual(self.local.calls[0]['body']['messages'], payload()['messages'])
+        self.gateway.editor_enabled = lambda: False
+        status, _, data = self.call(session=session)
+        self.assertEqual(status, 503)
+        self.assertIn('Включите её на главном экране', json.loads(data)['error']['message'])
+        self.assertEqual((len(self.local.calls), len(self.cloud.calls)), (1, 0))
+
+    def test_local_task_model_is_reloaded_once_after_connection_failure_or_unload(self):
+        prepared = []
+        self.gateway.local_preparer = lambda context, role='editor': prepared.append(role)
+        connect, failures = self.gateway.connect, [ConnectionRefusedError('synthetic LM Studio restart')]
+        def flaky(route, body, provider=None):
+            if failures:
+                raise failures.pop()
+            return connect(route, body, provider)
+        self.gateway.connect = flaky
+        self.gateway.task_prepared = True  # loaded earlier, then LM Studio went away
+        session = self.register('local')
+        self.assertEqual(self.call(session=session)[0], 200)
+        self.assertEqual(prepared, ['task'])
+        self.local.statuses = [404, 200]  # the idle TTL unloaded the identifier
+        self.assertEqual(self.call(session=session)[0], 200)
+        self.assertEqual((prepared, len(self.local.calls)), (['task', 'task'], 3))
+
+    def test_mixed_gateway_and_local_sessions_coexist(self):
+        local_session = self.register('local')
+        self.cloud.statuses = [400, 200]
+        self.assertEqual(self.call()[0], 200)
+        self.assertEqual(self.local.calls[0]['body']['messages'][0]['content'], implementation.REPAIR_INSTRUCTION)
+        status, headers, _ = self.call(session=local_session)
+        self.assertEqual((status, headers['X-Qwen-Route']), (200, 'local'))
+        task = self.local.calls[1]['body']
+        self.assertEqual((task['model'], task['messages']), ('local-coder', payload()['messages']))
+        self.assertEqual(len(self.cloud.calls), 2)
+        modes = [json.loads(request(self.base, session['token'], path='/session')[2])['mode'] for session in (self.session, local_session)]
+        self.assertEqual(modes, ['gateway', 'local'])
+
+    def test_health_reports_mode_of_new_sessions(self):
+        expected = {'gateway': ('cloud', 'prompt_editor_only', 'local_prompt_repair_then_cloud'),
+                    'cloud': ('cloud', 'none', 'passthrough'), 'local': ('local', 'task_executor', 'passthrough')}
+        for mode, values in expected.items():
+            self.gateway.mode_provider = lambda mode=mode: mode
+            health = json.loads(request(self.base, '', path='/health')[2])
+            self.assertEqual((health['mode'], health['taskProvider'], health['localModelRole'], health['http400Strategy']),
+                             (mode, *values))
+
+    def test_local_model_released_only_after_last_local_session_ends(self):
+        releases = []
+        self.gateway.local_releaser = lambda: releases.append(True)
+        first, second = self.register('local'), self.register('local')
+        self.assertEqual(request(self.base, first['token'], {}, '/session/end')[0], 200)
+        time.sleep(0.2)
+        self.assertEqual(releases, [])
+        self.assertEqual(request(self.base, second['token'], {}, '/session/end')[0], 200)
+        for _ in range(100):
+            if releases:
+                break
+            time.sleep(0.05)
+        self.assertEqual(releases, [True])
+        self.assertFalse(self.gateway.reap_local())
+        self.assertEqual(request(self.base, 'wrong', {}, '/session/end')[0], 401)
+
+    def test_reaper_releases_silent_local_sessions_and_heartbeat_keeps_them(self):
+        releases = []
+        self.gateway.local_releaser = lambda: releases.append(True)
+        self.assertFalse(self.gateway.reap_local())  # no local session yet: nothing to release
+        session = self.register('local')
+        self.gateway.seen[session['sessionId']] -= 120
+        self.assertEqual(request(self.base, session['token'], path='/session')[0], 200)  # the launcher's heartbeat
+        self.assertFalse(self.gateway.reap_local())
+        self.assertTrue(self.gateway.reap_local(time.monotonic() + 61))
+        self.assertFalse(self.gateway.reap_local(time.monotonic() + 120))
+        self.assertEqual(releases, [True])
+
+    def test_prompt_repair_keeps_model_loaded_for_live_local_session(self):
+        releases = []
+        self.gateway.local_releaser = lambda: releases.append(True)
+        self.register('local')
+        self.cloud.statuses = [400, 200]
+        self.assertEqual(self.call()[0], 200)
+        self.assertEqual(releases, [])
+        self.assertTrue(self.gateway.reap_local(time.monotonic() + 61))
+        self.assertEqual(releases, [True])
+
+    def test_registration_validates_mode_provider_and_local_snapshot(self):
+        strict = implementation.Gateway({**self.gateway.config, 'localBaseUrl': 'http://127.0.0.1:1234/v1'}, self.folder / 'strict',
+                                        PROJECTS, self.folder / 'strict-events.jsonl', 'test-control')
+        provider = {'id': 'custom', 'title': 'Own', 'baseUrl': '', 'model': 'm', 'models': ['m'], 'secret': 'custom'}
+        for url in ('https://gpu.example/v1', 'http://127.0.0.1:8000/v1', 'http://localhost:8000/v1', 'http://[::1]:8000/v1'):
+            self.assertEqual(strict.register(self.project, 'cloud', {**provider, 'baseUrl': url})['mode'], 'cloud')
+        invalid = [{'baseUrl': url} for url in ('http://gpu.example/v1', 'https://user:secret@gpu.example/v1',
+                                                 'https://gpu.example/v1?key=x', 'https://gpu.example/v1#x', '')]
+        invalid += [{'id': 'kitani', 'baseUrl': 'http://127.0.0.1:8000/v1'},
+                    {'baseUrl': 'https://gpu.example/v1', 'models': ['m', 'local-coder']},
+                    {'baseUrl': 'https://gpu.example/v1', 'model': 'absent'}]
+        for change in invalid:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                strict.register(self.project, 'gateway', {**provider, **change})
+        with self.assertRaises(ValueError):
+            strict.register(self.project, 'local', None, {'context': 65536})
+        status, _, data = request(self.base, 'test-control', {'project': str(self.project), 'mode': 'remote'}, '/admin/sessions')
+        self.assertEqual(status, 400)
 
 
 def real_local_repair():

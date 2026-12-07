@@ -1,7 +1,8 @@
-"""Loopback gateway: cloud HTTP 400 -> local prompt editor -> cloud retry.
+"""Loopback gateway for Qwen Code sessions; each session keeps the mode it was registered with.
 
-Normal event logs exclude request bodies, responses and credentials. Task requests always
-go to the cloud. LM Studio is called only by the prompt editor after HTTP 400.
+gateway: cloud HTTP 400 -> local prompt editor -> cloud retry. cloud: passthrough to the
+session's cloud provider. local: every task runs on the LM Studio model, without prompt editing.
+Normal event logs exclude request bodies, responses and credentials.
 An explicitly armed, one-request diagnostic can save bodies locally under temp.
 """
 import argparse
@@ -209,8 +210,20 @@ def atomic_json(path, value):
     os.replace(temporary, path)
 
 
-def cloud_credential(config):
-    return runtime.qwen_key()
+def has_image(body):
+    return any(isinstance(item, dict) and item.get('type') in ('image_url', 'input_image', 'image')
+               for message in body['messages'] if isinstance(message, dict) and isinstance(message.get('content'), list)
+               for item in message['content'])
+
+
+def thinking_disabled(body):
+    kwargs = body.get('chat_template_kwargs')
+    return (body.get('enable_thinking') is False or body.get('reasoning_effort') == 'none'
+            or isinstance(kwargs, dict) and kwargs.get('enable_thinking') is False)
+
+
+def cloud_credential(provider):
+    return runtime.provider_key(provider)
 
 
 def local_launcher():
@@ -220,9 +233,8 @@ def local_launcher():
     return launcher
 
 
-def prepare_local(context):
-    launcher = local_launcher()
-    launcher.ensure_model(launcher.programs(), launcher.environment('local'), context)
+def prepare_local(context, role='editor'):
+    local_launcher().ensure_model(context=context, role=role)
 
 
 def release_local():
@@ -244,12 +256,13 @@ class Gateway:
     def __init__(self, config, state_dir, projects, event_log, control_key,
                  credential_provider=cloud_credential, local_preparer=prepare_local,
                  gpu_provider=free_vram, allow_test_upstream=False,
-                 local_releaser=None, editor_enabled=lambda: True):
+                 local_releaser=None, editor_enabled=lambda: True, mode_provider=runtime.mode):
         self.config = config
         self.state_dir, self.projects, self.event_log = Path(state_dir), Path(projects).resolve(), Path(event_log)
         self.control_key = control_key
         self.credential_provider, self.local_preparer, self.gpu_provider = credential_provider, local_preparer, gpu_provider
-        self.local_releaser, self.editor_enabled = local_releaser, editor_enabled
+        self.local_releaser, self.editor_enabled, self.mode_provider = local_releaser, editor_enabled, mode_provider
+        self.allow_test_upstream = allow_test_upstream
         self.local_attempted = False
         self.lock = threading.RLock()
         self.state_file = self.state_dir / 'sessions.json'
@@ -258,37 +271,32 @@ class Gateway:
             raise RuntimeError('Invalid gateway state.')
         migrated = False
         for session in self.state['sessions'].values():
-            if session.get('route') != 'cloud':
-                session.update(route='cloud', reason='cloud_tasks_local_prompt_editor')
+            if session.get('mode') not in runtime.MODES:
+                # Sessions persisted before modes existed, including legacy local routes.
+                session.update(mode='gateway', provider=self.default_provider(), route='cloud',
+                               reason='cloud_tasks_local_prompt_editor')
                 migrated = True
             if session.get('cloudModel') == config['localModel']:
                 session.pop('cloudModel')
                 migrated = True
         if migrated:
             atomic_json(self.state_file, self.state)
-        self.local_prepared = False
+        self.local_prepared = self.task_prepared = self.local_used = False
+        self.seen = {}  # live local session id -> monotonic time of its last heartbeat
         self.active_requests = 0
         self.stopping = False
         self.prompt_cache = OrderedDict()
         self.prompt_cache_bytes = 0
-        self.cloud_models = config.get('cloudModels', [config['cloudModel']])
-        if (not isinstance(self.cloud_models, list) or not self.cloud_models
-                or any(not isinstance(model, str) or not model.strip() for model in self.cloud_models)
-                or config['cloudModel'] not in self.cloud_models or config['localModel'] in self.cloud_models):
-            raise ValueError('cloudModels must contain the default cloud model and exclude the local model.')
         self.max_repairs = config.get('maxPromptRepairAttempts', 2)
         if type(self.max_repairs) is not int or not 0 <= self.max_repairs <= 3:
             raise ValueError('maxPromptRepairAttempts must be an integer from 0 to 3.')
         self.build = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
-        cloud, local = urlsplit(config['cloudBaseUrl']), urlsplit(config['localBaseUrl'])
-        if not allow_test_upstream and cloud.scheme != 'https':
-            raise ValueError('Cloud upstream must use HTTPS.')
+        local = urlsplit(config['localBaseUrl'])
         if local.scheme != 'http' or local.hostname != '127.0.0.1' or local.port != 1234:
             if not allow_test_upstream:
                 raise ValueError('Local upstream must be LM Studio on 127.0.0.1:1234.')
-        for url in (cloud, local):
-            if url.username or url.password or url.query or url.fragment:
-                raise ValueError('Invalid upstream URL.')
+        if local.username or local.password or local.query or local.fragment:
+            raise ValueError('Invalid upstream URL.')
 
     def event(self, event, **fields):
         self.event_log.parent.mkdir(parents=True, exist_ok=True)
@@ -324,25 +332,90 @@ class Gateway:
             raise ValueError('Project must be an existing directory.')
         return path
 
-    def register(self, project, force_local=False):
+    def default_provider(self):
+        """Provider of sessions registered without a snapshot (older launchers and persisted state)."""
+        name = self.config.get('provider', 'qwencloud')
+        return {'id': name, 'title': self.config.get('providers', {}).get(name, {}).get('title', name),
+                'baseUrl': self.config['cloudBaseUrl'], 'model': self.config['cloudModel'],
+                'models': self.config.get('cloudModels', [self.config['cloudModel']]),
+                'secret': self.config.get('cloudSecret', 'qwen')}
+
+    def checked_provider(self, provider):
+        if not isinstance(provider, dict):
+            raise ValueError('Неверные параметры облачного провайдера.')
+        models, url = provider.get('models'), urlsplit(provider.get('baseUrl') or '')
+        if (not isinstance(models, list) or not models or any(not isinstance(model, str) or not model.strip() for model in models)
+                or provider.get('model') not in models or self.config['localModel'] in models
+                or provider.get('secret') not in ('qwen', 'kitani', 'custom')):  # never the HF token
+            raise ValueError('Выберите облачную модель провайдера в настройках Supa Dev.')
+        tunnel = provider.get('id') == 'custom' and url.scheme == 'http' and url.hostname in ('127.0.0.1', 'localhost', '::1')
+        if (not (url.scheme == 'https' or tunnel or self.allow_test_upstream) or not url.hostname
+                or url.username or url.password or url.query or url.fragment):
+            raise ValueError('Адрес провайдера должен начинаться с https:// (свой сервер также http://127.0.0.1) '
+                             'и не содержать логина, параметров и фрагмента.')
+        return {key: provider.get(key) for key in ('id', 'title', 'baseUrl', 'model', 'models', 'secret')}
+
+    def register(self, project, mode='gateway', provider=None, local=None):
         with self.lock:
             project = self.project(project)
+            if mode not in runtime.MODES:
+                raise ValueError('Неизвестный режим работы.')
+            session = {'id': str(uuid.uuid4()), 'project': str(project), 'mode': mode,
+                       'route': 'local' if mode == 'local' else 'cloud',
+                       'reason': 'local_mode' if mode == 'local' else 'cloud_primary'}
+            if mode == 'local':
+                sampling = local.get('sampling') if isinstance(local, dict) else None
+                if (not isinstance(sampling, dict) or not all(isinstance(sampling.get(key), dict) for key in ('thinking', 'nonThinking'))
+                        or type(local.get('context')) is not int or local['context'] <= 0):
+                    raise ValueError('Неполные параметры локальной модели.')
+                session['local'] = {key: local.get(key) for key in ('model', 'title', 'context', 'sampling')}
+            else:
+                session['provider'] = self.checked_provider(provider or self.default_provider())
             token = secrets.token_urlsafe(32)
-            # force_local is accepted for compatibility with old clients only.
-            session = {'id': str(uuid.uuid4()), 'project': str(project), 'route': 'cloud', 'reason': 'cloud_primary'}
             self.state['sessions'][hashlib.sha256(token.encode()).hexdigest()] = session
             atomic_json(self.state_file, self.state)
+            self.heartbeat(session)
             return {'token': token, **self.public_session(session)}
 
     def session(self, token):
         return self.state['sessions'].get(hashlib.sha256(token.encode()).hexdigest())
 
     def public_session(self, session):
-        return {'sessionId': session['id'], 'route': 'cloud', 'reason': session['reason'],
+        local = session['mode'] == 'local'
+        return {'sessionId': session['id'], 'mode': session['mode'], 'route': session['route'], 'reason': session['reason'],
                 'fallbackCount': session.get('fallbackCount', 0),
                 'fallbackScope': 'prompt_repair',
                 'promptRepairCount': session.get('promptRepairCount', 0),
-                'model': session.get('cloudModel', self.config['cloudModel'])}
+                'model': self.config['localModel'] if local else session.get('cloudModel', session['provider']['model'])}
+
+    def heartbeat(self, session):
+        if session['mode'] == 'local':
+            self.seen[session['id']] = time.monotonic()
+            self.local_used = True
+
+    def live_local(self, now=None):
+        now = time.monotonic() if now is None else now
+        return any(now - seen < 60 for seen in list(self.seen.values()))
+
+    def reap_local(self, now=None):
+        """Release the task model once no local session is live (ended or silent for 60 s)."""
+        now = time.monotonic() if now is None else now
+        # The lock also waits for an active completion to finish before unloading.
+        with self.lock:
+            for session_id, seen in list(self.seen.items()):
+                if now - seen >= 60:
+                    self.seen.pop(session_id, None)
+            if self.seen or not self.local_used:
+                return False
+            self.local_used = self.task_prepared = False
+            if self.local_releaser is not None:
+                try:
+                    self.local_releaser()
+                    self.event('local_model_unloaded')
+                except Exception as error:
+                    # LM Studio's idle TTL remains the backup.
+                    self.event('local_model_unload_failed', errorType=type(error).__name__)
+            return True
 
     def repair_prompt(self, original, cloud_error, session, request_id, attempt):
         content_error = any(term in cloud_error.lower() for term in (
@@ -421,7 +494,9 @@ class Gateway:
         except Exception as error:
             raise PromptRepairError('Local prompt editing failed validation; no task was executed locally.') from error
         finally:
-            if self.local_attempted and self.local_releaser is not None:
+            # A live local session keeps using the loaded model; the reaper releases it later.
+            if self.local_attempted and self.local_releaser is not None and not self.live_local():
+                self.task_prepared = False
                 try:
                     self.local_releaser()
                     self.event('local_editor_unloaded', requestId=request_id)
@@ -608,12 +683,41 @@ class Gateway:
             body['tool_choice'] = 'required'
         return body
 
-    def connect(self, route, body):
-        url = urlsplit(self.config['localBaseUrl'] if route == 'local' else self.config['cloudBaseUrl'])
+    def task_connect(self, body, session, request_id):
+        """Send a local-mode task to LM Studio with the session's sampling. No prompt editing."""
+        off = thinking_disabled(body)
+        task = {**body, **session['local']['sampling']['nonThinking' if off else 'thinking'], 'model': self.config['localModel']}
+        if off:
+            # LM Studio maps only this OpenAI field to its native enableThinking flag.
+            task['reasoning_effort'] = 'none'
+        fresh = False
+        while True:
+            if not self.task_prepared:
+                self.local_preparer(session['local']['context'], role='task')
+                self.task_prepared = fresh = True
+            try:
+                connection, response = self.connect('local', task)
+            except OSError:
+                if fresh:
+                    raise
+                self.task_prepared = False
+                continue
+            if response.status in (400, 404) and not fresh:
+                # After an idle-TTL unload LM Studio rejects the identifier: reload once and retry.
+                response.close()
+                connection.close()
+                self.task_prepared = False
+                continue
+            self.event('upstream', requestId=request_id, sessionId=session['id'], route='local', purpose='task',
+                       status=response.status)
+            return connection, response
+
+    def connect(self, route, body, provider=None):
+        url = urlsplit(self.config['localBaseUrl'] if route == 'local' else provider['baseUrl'])
         connection_type = http.client.HTTPSConnection if url.scheme == 'https' else http.client.HTTPConnection
         connection = connection_type(url.hostname, url.port, timeout=self.config.get('upstreamTimeoutSeconds', 300))
         # No redirects, no proxy inherited from the environment, no automatic retry.
-        credential = 'lm-studio-local' if route == 'local' else self.credential_provider(self.config)
+        credential = 'lm-studio-local' if route == 'local' else self.credential_provider(provider)
         headers = {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + credential, 'Accept-Encoding': 'identity'}
         data = json.dumps(body, ensure_ascii=False).encode('utf-8')
         try:
@@ -628,7 +732,7 @@ class Gateway:
             raise PromptRepairError('Local prompt editor was stopped in Supa Dev. Cloud requests remain available.')
         self.local_attempted = True
         if not self.local_prepared or self.gpu_provider() < self.config['vramReserveMiB']:
-            self.local_preparer(self.config['contextLength'])
+            self.local_preparer(self.config['contextLength'], role='editor')
             self.local_prepared = True
         if self.gpu_provider() < self.config['vramReserveMiB']:
             raise RuntimeError('Local inference paused: insufficient VRAM reserve.')
@@ -660,19 +764,26 @@ def handler_for(gateway):
 
         def do_GET(self):
             if self.path == '/health':
+                # The mode for new sessions; registered sessions keep their own.
+                mode = gateway.mode_provider()
                 return self.json_response(200, {'service': 'qwen-work-gateway', 'protocolVersion': PROTOCOL_VERSION,
-                    'build': gateway.build, 'http400Strategy': 'local_prompt_repair_then_cloud',
+                    'build': gateway.build, 'mode': mode,
+                    'http400Strategy': 'local_prompt_repair_then_cloud' if mode == 'gateway' else 'passthrough',
                     'runtimeRoot': str(ROOT), 'activeRequests': gateway.active_requests,
-                    'taskProvider': 'cloud', 'localModelRole': 'prompt_editor_only', 'maxPromptRepairAttempts': gateway.max_repairs})
+                    'taskProvider': 'local' if mode == 'local' else 'cloud',
+                    'localModelRole': {'gateway': 'prompt_editor_only', 'cloud': 'none', 'local': 'task_executor'}[mode],
+                    'maxPromptRepairAttempts': gateway.max_repairs})
             # Status must remain readable while a completion owns the inference
             # lock, so the launcher can announce fallback before generation ends.
             session = gateway.session(self.token())
             if not session:
                 return self.error(401, 'A registered gateway session is required.')
             if self.path == '/session':
+                gateway.heartbeat(session)
                 return self.json_response(200, gateway.public_session(session))
             if self.path == '/v1/models':
-                models = [{'id': model, 'object': 'model', 'owned_by': 'qwen-work-gateway'} for model in gateway.cloud_models]
+                ids = [gateway.config['localModel']] if session['mode'] == 'local' else session['provider']['models']
+                models = [{'id': model, 'object': 'model', 'owned_by': 'qwen-work-gateway'} for model in ids]
                 return self.json_response(200, {'object': 'list', 'data': models})
             return self.error(404, 'Unsupported gateway endpoint.')
 
@@ -695,7 +806,20 @@ def handler_for(gateway):
                 if self.path == '/admin/sessions':
                     if not hmac.compare_digest(self.token(), gateway.control_key):
                         return self.error(401, 'Invalid control credential.')
-                    return self.json_response(200, gateway.register(body['project'], bool(body.get('forceLocal', False))))
+                    try:
+                        # An old launcher sends only the project: such a session uses the gateway mode.
+                        return self.json_response(200, gateway.register(body['project'], body.get('mode', 'gateway'),
+                                                                        body.get('provider'), body.get('local')))
+                    except (KeyError, TypeError, ValueError) as error:
+                        return self.error(400, str(error))
+                if self.path == '/session/end':
+                    session = gateway.session(self.token())
+                    if not session:
+                        return self.error(401, 'A registered gateway session is required.')
+                    gateway.seen.pop(session['id'], None)
+                    # Unloading can wait for an active completion; do not hold the launcher.
+                    threading.Thread(target=gateway.reap_local, daemon=True).start()
+                    return self.json_response(200, {'ended': True})
                 if self.path == '/admin/prompt-cache':
                     if not hmac.compare_digest(self.token(), gateway.control_key):
                         return self.error(401, 'Invalid control credential.')
@@ -732,11 +856,21 @@ def handler_for(gateway):
                         return self.error(400, 'messages must be an array.')
                     gateway.active_requests += 1
                     active = True
-                    route = 'cloud'
-                    if route == 'cloud':
-                        model = body.get('model', gateway.config['cloudModel'])
+                    mode = session['mode']
+                    if mode == 'local':
+                        route = 'local'
+                        if has_image(body):
+                            return self.error(400, 'Локальная модель работает только с текстом: уберите изображения '
+                                                   'из запроса или выберите облачный режим.')
+                        if not gateway.editor_enabled():
+                            return self.error(503, 'Локальная модель остановлена в Supa Dev. Включите её на главном экране.')
+                        connection, response = gateway.task_connect(body, session, request_id)
+                    else:
+                        route = 'cloud'
+                        provider = session['provider']
+                        model = body.get('model', provider['model'])
                         if model == gateway.config['localModel']:
-                            model = gateway.config['cloudModel']
+                            model = provider['model']
                         if not isinstance(model, str) or not model.strip():
                             return self.error(400, 'A nonempty cloud model id is required.')
                         if session.get('cloudModel') != model:
@@ -747,9 +881,10 @@ def handler_for(gateway):
                         cloud_body, cache_hits = gateway.cached_prompt(original_cloud_body, session)
                         if cache_hits:
                             gateway.event('prompt_edits_reused', requestId=request_id, sessionId=session['id'], textFields=cache_hits)
-                        connection, response = gateway.connect('cloud', cloud_body)
+                        connection, response = gateway.connect('cloud', cloud_body, provider)
                         gateway.event('upstream', requestId=request_id, sessionId=session['id'], route='cloud', status=response.status)
-                        while response.status == 400 and repairs < gateway.max_repairs:
+                        # The cloud mode returns every cloud response, including HTTP 400, unchanged.
+                        while mode == 'gateway' and response.status == 400 and repairs < gateway.max_repairs:
                             error_body = response.read(1048577)
                             if len(error_body) > 1048576:
                                 raise PromptRepairError('Cloud error response exceeds the editing limit; no task was executed locally.')
@@ -776,7 +911,7 @@ def handler_for(gateway):
                                 return
                             cloud_body = repaired
                             gateway.diagnostic(diagnostic, f'repaired-{repairs}.json', cloud_body)
-                            connection, response = gateway.connect('cloud', cloud_body)
+                            connection, response = gateway.connect('cloud', cloud_body, provider)
                             gateway.event('upstream', requestId=request_id, sessionId=session['id'], route='cloud',
                                           status=response.status, promptRepairAttempt=repairs)
                         gateway.diagnostic(diagnostic, 'result.json', {'status': response.status, 'repairs': repairs})
@@ -790,7 +925,7 @@ def handler_for(gateway):
                     self.send_header('Cache-Control', 'no-cache')
                     self.send_header('Connection', 'close')
                     self.send_header('X-Qwen-Route', route)
-                    self.send_header('X-Qwen-Session-Route', gateway.public_session(session)['route'])
+                    self.send_header('X-Qwen-Session-Route', session['route'])
                     self.send_header('X-Qwen-Prompt-Repairs', str(repairs))
                     self.end_headers()
                     sent_headers = True
@@ -805,11 +940,12 @@ def handler_for(gateway):
             except Exception as error:
                 # Exception text can contain upstream response bodies; log the type only.
                 gateway.event('request_failed', requestId=request_id, route=route, errorType=type(error).__name__)
+                # Local model loading errors are user-facing loader messages, never request data.
+                readable = isinstance(error, PromptRepairError) or route == 'local' and isinstance(error, RuntimeError)
                 if not sent_headers:
                     try:
-                        self.error(503 if isinstance(error, PromptRepairError) else 502,
-                                   str(error) if isinstance(error, PromptRepairError) else
-                                   'Gateway cloud request failed. See output/gateway-events.jsonl.')
+                        self.error(503 if readable else 502, str(error) if readable else
+                                   'Gateway request failed. See output/gateway-events.jsonl.')
                     except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                         pass
             finally:
@@ -841,6 +977,11 @@ def main():
                       local_releaser=release_local, editor_enabled=runtime.editor_enabled)
     server = make_server(gateway, config['host'], config['port'])
     gateway.event('started', port=config['port'], cloudModel=config['cloudModel'], localModel=config['localModel'])
+    def reap():
+        while True:
+            time.sleep(30)
+            gateway.reap_local()
+    threading.Thread(target=reap, daemon=True).start()
     server.serve_forever()
 
 
