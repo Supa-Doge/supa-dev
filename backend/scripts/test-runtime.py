@@ -166,6 +166,39 @@ class RuntimeTests(unittest.TestCase):
         runtime.save(custom/'settings.json',{'downloadsFolder':str(self.home/'GGUF models')})
         self.assertEqual(runtime.model_directory(),self.home/'GGUF models')
 
+    def test_sessions_come_from_qwen_listing_newest_first(self):
+        project = self.home / 'project'
+        project.mkdir()
+        lines = [
+            json.dumps({'sessionId': '11111111-aaaa', 'mtime': 1000, 'prompt': 'old task\nsecond line', 'cwd': str(project)}),
+            'not json',
+            json.dumps({'sessionId': 'bad id; calc', 'mtime': 3000, 'prompt': 'injected'}),
+            json.dumps({'sessionId': '22222222-bbbb', 'mtime': 2000, 'prompt': 'ignored', 'customTitle': 'Named'}),
+        ]
+        result = Mock(returncode=0, stdout='\n'.join(lines), stderr='')
+        with patch.object(runtime, 'qwen_programs', return_value=('node', 'cli')), patch.object(runtime, 'run', return_value=result) as run, patch.object(manager, 'emit') as emit:
+            found = manager.sessions(str(project))
+        self.assertEqual(run.call_args.args[0], ['node', 'cli', 'sessions', 'list', '--json', '--limit', '100'])
+        self.assertEqual(run.call_args.kwargs['cwd'], project.resolve())
+        self.assertEqual([(item['id'], item['title']) for item in found], [('22222222-bbbb', 'Named'), ('11111111-aaaa', 'old task')])
+        emit.assert_called_once_with('sessions', items=found)
+        result.returncode, result.stdout, result.stderr = 1, '', 'boom'
+        with patch.object(runtime, 'qwen_programs', return_value=('node', 'cli')), patch.object(runtime, 'run', return_value=result):
+            with self.assertRaisesRegex(RuntimeError, 'boom'):
+                manager.sessions(str(project))
+
+    def test_launch_resumes_only_plain_session_ids(self):
+        project = self.home / 'project'
+        project.mkdir()
+        fake = Mock()
+        with patch.object(runtime, 'qwen_programs'), patch.object(runtime, 'mode', return_value='local'), patch.object(manager, 'module', return_value=fake), patch.object(runtime, 'environment', return_value={}), patch.object(manager.shutil, 'which', side_effect=lambda name: '/usr/bin/xterm' if name == 'xterm' else None), patch.object(manager.subprocess, 'Popen') as popen, patch.object(manager, 'emit'):
+            manager.launch(str(project), '9f50f08d-8c76-4b0e-8766-b6caa5e71ca4')
+            self.assertIn('--resume=9f50f08d-8c76-4b0e-8766-b6caa5e71ca4', ' '.join(popen.call_args.args[0]))
+            for bad in ("x'; Remove-Item", '--help', 'short'):
+                with self.assertRaisesRegex(RuntimeError, 'идентификатор'):
+                    manager.launch(str(project), bad)
+            self.assertEqual(popen.call_count, 1)
+
     def test_native_arguments_are_forwarded(self):
         args=['--resume','some-session','--model','custom-cloud','--approval-mode=default','--include-directories','../other']
         self.assertEqual(launcher.qwen_command(('', '', 'node','cli'),{},self.home,args),['node','--expose-gc','cli',*args])

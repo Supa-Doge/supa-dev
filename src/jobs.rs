@@ -20,6 +20,8 @@ pub enum Event {
     Done(bool),
     Update(updater::Update),
     UpdateStatus(String),
+    /// Recent Qwen Code sessions of a project: [{id, title, when, cwd}], newest first.
+    Sessions(serde_json::Value),
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
@@ -29,6 +31,9 @@ pub enum Action {
     StopLocal,
     ResumeLocal,
     Launch(String),
+    /// Opens Qwen in `folder` continuing session `id`.
+    Resume(String, String),
+    Sessions(String),
     CheckUpdate,
 }
 
@@ -47,14 +52,16 @@ pub fn start(
             config::save(&settings, &secrets)?;
             let python = bootstrap::ensure(&tx, &cancel)?;
             let backend = config::home().join("runtime/backend/scripts/manage.py");
-            let (name, project) = match action {
-                Action::Install => ("install", None),
-                Action::Inspect => ("status", None),
-                Action::Configure => ("configure", None),
-                Action::StopLocal => ("stop-local", None),
-                Action::ResumeLocal => ("resume-local", None),
-                Action::Launch(folder) => ("launch", Some(folder)),
-                _ => unreachable!(),
+            let (name, project, resume) = match action {
+                Action::Install => ("install", None, None),
+                Action::Inspect => ("status", None, None),
+                Action::Configure => ("configure", None, None),
+                Action::StopLocal => ("stop-local", None, None),
+                Action::ResumeLocal => ("resume-local", None, None),
+                Action::Launch(folder) => ("launch", Some(folder), None),
+                Action::Resume(folder, id) => ("launch", Some(folder), Some(id)),
+                Action::Sessions(folder) => ("sessions", Some(folder), None),
+                Action::CheckUpdate => unreachable!(),
             };
             let mut command = config::command(python);
             command
@@ -67,6 +74,9 @@ pub fn start(
                 .stderr(Stdio::piped());
             if let Some(project) = project {
                 command.arg("--project").arg(project);
+            }
+            if let Some(id) = resume {
+                command.arg("--resume").arg(id);
             }
             #[cfg(unix)]
             {
@@ -87,6 +97,7 @@ pub fn start(
                                 value["progress"].as_f64().unwrap_or(0.) as f32,
                             )),
                             "status" => Some(Event::Status(value["components"].clone())),
+                            "sessions" => Some(Event::Sessions(value["items"].clone())),
                             "error" => Some(Event::Error(message)),
                             "log" => Some(Event::Log(message)),
                             _ => None,

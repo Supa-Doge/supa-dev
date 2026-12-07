@@ -1,8 +1,10 @@
 """Installer/status/terminal bridge. JSON-lines is the desktop application's IPC."""
 import argparse
+from datetime import datetime
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -145,10 +147,44 @@ def resume_local():
     status()
     progress('Локальная модель включена. Она загрузится, только когда понадобится.', 1)
 
-def launch(project):
+def sessions(project, limit=100):
+    """Recent Qwen Code sessions of a project folder, newest first, from Qwen's own listing."""
+    folder = Path(project).expanduser().resolve() if project else runtime.workspace()
+    if not folder.is_dir():
+        emit('sessions', items=[])
+        return []
+    node, cli = runtime.qwen_programs()
+    result = runtime.run([node, cli, 'sessions', 'list', '--json', '--limit', str(limit)], timeout=60, cwd=folder)
+    if result.returncode:
+        detail = (result.stderr.strip() or result.stdout.strip()).splitlines()
+        raise RuntimeError('Не удалось получить список сессий Qwen: ' + (detail[-1] if detail else f'код {result.returncode}'))
+    found = []
+    for line in result.stdout.splitlines():
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(item, dict) or not SESSION_ID.fullmatch(str(item.get('sessionId', ''))):
+            continue
+        text = (item.get('customTitle') or item.get('prompt') or '').strip()
+        mtime = item.get('mtime') or 0
+        found.append({'id': item['sessionId'], 'title': text.splitlines()[0][:300] if text else 'Без названия',
+                      'when': datetime.fromtimestamp(mtime / 1000).strftime('%d.%m.%Y %H:%M') if mtime else '',
+                      'cwd': item.get('cwd') or str(folder), 'mtime': mtime})
+    found.sort(key=lambda item: item['mtime'], reverse=True)
+    emit('sessions', items=found)
+    return found
+
+SESSION_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{7,63}')
+
+def launch(project, resume=None):
     folder = Path(project).expanduser().resolve() if project else runtime.workspace()
     if not folder.is_dir():
         raise RuntimeError('Выбранная папка проекта не существует.')
+    # The id ends up in a PowerShell command line: accept only plain session ids.
+    if resume is not None and not SESSION_ID.fullmatch(resume):
+        raise RuntimeError('Неверный идентификатор сессии Qwen.')
+    extra = [f'--resume={resume}'] if resume else []
     runtime.qwen_programs()
     if runtime.mode() != 'local':
         runtime.provider_key()
@@ -160,7 +196,7 @@ def launch(project):
     script = str(runtime.ROOT / 'scripts/qwen-work.py')
     if runtime.WIN:
         quote = lambda value: "'" + value.replace("'", "''") + "'"
-        expression = f'& {quote(executable)} {quote(script)} --project {quote(str(folder))}'
+        expression = ' '.join(['&', quote(executable), quote(script), '--project', quote(str(folder)), *map(quote, extra)])
         # Visible by design: this is the terminal the user explicitly requested.
         command = ['powershell.exe', '-NoExit', '-Command', expression]
         if shutil.which('wt.exe'):
@@ -169,26 +205,29 @@ def launch(project):
         else:
             subprocess.Popen(command, cwd=folder, env=env, creationflags=subprocess.CREATE_NEW_CONSOLE)
     else:
-        args = [executable, script, '--project', str(folder)]
+        args = [executable, script, '--project', str(folder), *extra]
         for terminal, separator in [('x-terminal-emulator','-e'), ('gnome-terminal','--'), ('konsole','-e'), ('xfce4-terminal','-x'), ('xterm','-e')]:
             if shutil.which(terminal):
                 subprocess.Popen([terminal, separator, *args], cwd=folder, env=env, start_new_session=True)
                 break
         else:
             raise RuntimeError('Не найден терминал. Установите xterm и повторите запуск.')
-    emit('log', message='Qwen открыт в терминале.')
+    emit('log', message='Qwen открыт в терминале' + (f', продолжается сессия {resume}.' if resume else '.'))
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['status','install','configure','launch','stop-local','resume-local'])
+    parser.add_argument('action', choices=['status','install','configure','launch','sessions','stop-local','resume-local'])
     parser.add_argument('--project')
+    parser.add_argument('--resume')
     args = parser.parse_args()
     if args.action == 'status':
         status()
     elif args.action == 'install':
         install()
     elif args.action == 'launch':
-        launch(args.project)
+        launch(args.project, args.resume)
+    elif args.action == 'sessions':
+        sessions(args.project)
     elif args.action == 'stop-local':
         stop_local()
     elif args.action == 'resume-local':

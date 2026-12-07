@@ -27,6 +27,7 @@ const TILES: [(&str, &str, &str); 4] = [
     ("model", "Модель", "Не скачана"),
 ];
 const MODEL_DOWNLOAD: &str = "Загрузка модели";
+const SESSIONS_PER_PAGE: usize = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Debug)]
 enum WizardStep {
@@ -71,6 +72,7 @@ struct App {
     update_checking: bool,
     update_prompt: bool,
     postponed_update: Option<String>,
+    sessions: Sessions,
 }
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -98,6 +100,7 @@ impl App {
             update_checking: false,
             update_prompt: false,
             postponed_update: None,
+            sessions: Sessions::new(),
             project: settings.workspace.clone(),
             page: 0,
             settings,
@@ -144,7 +147,10 @@ impl App {
         if self.busy {
             return;
         }
-        if matches!(action, jobs::Action::Configure | jobs::Action::Launch(_)) {
+        if matches!(
+            action,
+            jobs::Action::Configure | jobs::Action::Launch(_) | jobs::Action::Resume(..)
+        ) {
             self.mode_note = false;
         }
         self.error = None;
@@ -314,7 +320,7 @@ impl App {
         let installing = self.busy && self.active_action == Some(jobs::Action::Install);
         if installed || installing {
             ui.label("Папка проекта");
-            let (_, launch) = egui::Sides::new().shrink_left().show(
+            let (field, launch) = egui::Sides::new().shrink_left().show(
                 ui,
                 |ui| {
                     ui.add(
@@ -330,6 +336,23 @@ impl App {
             );
             if launch {
                 self.start(jobs::Action::Launch(self.project.clone()));
+            }
+            // Fetch once the path is no longer being typed, so each keystroke does not run Qwen.
+            if installed
+                && !field.has_focus()
+                && self.sessions.project.as_deref() != Some(&self.project)
+            {
+                self.sessions
+                    .fetch(&self.project, &self.settings, &self.secrets);
+            }
+            if installed {
+                if let Some((folder, id)) = self.sessions.ui(
+                    ui,
+                    !self.busy,
+                    (&self.project, &self.settings, &self.secrets),
+                ) {
+                    self.start(jobs::Action::Resume(folder, id));
+                }
             }
         } else if self.busy {
             theme::loading(ui, &self.progress.0);
@@ -739,7 +762,7 @@ impl App {
             Some(jobs::Action::Configure) => "Настройки не применены к Qwen",
             Some(jobs::Action::StopLocal) => "Модель не выгружена",
             Some(jobs::Action::ResumeLocal) => "Локальная модель не включена",
-            Some(jobs::Action::Launch(_)) => "Qwen не запущен",
+            Some(jobs::Action::Launch(_) | jobs::Action::Resume(..)) => "Qwen не запущен",
             _ => "Действие не выполнено",
         };
         let mut actions = vec![];
@@ -1087,7 +1110,15 @@ impl eframe::App for App {
                     self.update = Some(value);
                 }
                 jobs::Event::UpdateStatus(value) => self.update_message = value,
+                jobs::Event::Sessions(_) => {}
             }
+        }
+        while let Ok(event) = self.sessions.rx.try_recv() {
+            let event = match event {
+                jobs::Event::Error(error) => jobs::Event::Error(self.redact(error)),
+                event => event,
+            };
+            self.sessions.event(event);
         }
         if let Some(action) = self.pending.take() {
             self.start(action);
@@ -1220,6 +1251,136 @@ impl eframe::App for App {
 fn gb(bytes: f64) -> String {
     format!("{:.1} ГБ", bytes / 1e9).replace('.', ",")
 }
+/// The «Последние сессии» list: Qwen Code's own session listing for the project, paged locally.
+struct Sessions {
+    items: Vec<serde_json::Value>,
+    /// Project the list was (or is being) loaded for.
+    project: Option<String>,
+    loading: bool,
+    error: Option<String>,
+    page: usize,
+    tx: mpsc::Sender<jobs::Event>,
+    rx: mpsc::Receiver<jobs::Event>,
+}
+impl Sessions {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            items: vec![],
+            project: None,
+            loading: false,
+            error: None,
+            page: 0,
+            tx,
+            rx,
+        }
+    }
+    fn fetch(&mut self, project: &str, settings: &config::Settings, secrets: &config::Secrets) {
+        if self.loading {
+            return;
+        }
+        self.loading = true;
+        self.error = None;
+        self.project = Some(project.to_string());
+        jobs::start(
+            jobs::Action::Sessions(project.to_string()),
+            settings.clone(),
+            secrets.clone(),
+            self.tx.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+    }
+    fn event(&mut self, event: jobs::Event) {
+        match event {
+            jobs::Event::Sessions(items) => {
+                self.items = items.as_array().cloned().unwrap_or_default();
+                self.page = 0;
+            }
+            jobs::Event::Error(error) if self.error.is_none() => self.error = Some(error),
+            jobs::Event::Done(_) => self.loading = false,
+            _ => {}
+        }
+    }
+    fn pages(&self) -> usize {
+        self.items.len().div_ceil(SESSIONS_PER_PAGE).max(1)
+    }
+    /// Returns (folder, session id) when the user picks a session to continue.
+    fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        enabled: bool,
+        (project, settings, secrets): (&str, &config::Settings, &config::Secrets),
+    ) -> Option<(String, String)> {
+        let mut chosen = None;
+        theme::section(ui, "Последние сессии");
+        if let Some(error) = &self.error {
+            ui.colored_label(theme::WARNING, error);
+        } else if self.loading && self.items.is_empty() {
+            theme::loading(ui, "Загружаем сессии Qwen…");
+        } else if self.items.is_empty() {
+            ui.label(theme::caption(
+                "В этой папке ещё нет сессий Qwen. Они появятся после первого запуска.",
+            ));
+        }
+        self.page = self.page.min(self.pages() - 1);
+        if !self.items.is_empty() {
+            theme::card(ui, |ui| {
+                for item in self
+                    .items
+                    .iter()
+                    .skip(self.page * SESSIONS_PER_PAGE)
+                    .take(SESSIONS_PER_PAGE)
+                {
+                    let title = item["title"].as_str().unwrap_or_default();
+                    egui::Sides::new().shrink_left().show(
+                        ui,
+                        |ui| {
+                            ui.add(Label::new(title).truncate()).on_hover_text(title);
+                        },
+                        |ui| {
+                            if ui
+                                .add_enabled(enabled, egui::Button::new("Продолжить"))
+                                .clicked()
+                            {
+                                let folder = item["cwd"].as_str().unwrap_or(project);
+                                let id = item["id"].as_str().unwrap_or_default();
+                                chosen = Some((folder.to_string(), id.to_string()));
+                            }
+                            ui.label(theme::caption(item["when"].as_str().unwrap_or_default()));
+                        },
+                    );
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            if self.pages() > 1 {
+                if ui
+                    .add_enabled(self.page > 0, egui::Button::new("Назад"))
+                    .clicked()
+                {
+                    self.page -= 1;
+                }
+                ui.label(format!("{} из {}", self.page + 1, self.pages()));
+                if ui
+                    .add_enabled(self.page + 1 < self.pages(), egui::Button::new("Далее"))
+                    .clicked()
+                {
+                    self.page += 1;
+                }
+            }
+            if ui
+                .add_enabled(!self.loading, egui::Button::new("Обновить"))
+                .clicked()
+            {
+                self.fetch(project, settings, secrets);
+            }
+            if self.loading {
+                ui.spinner();
+            }
+        });
+        chosen
+    }
+}
 fn disk_text(bytes: f64) -> String {
     // shortcut: fixed 100 MB headroom over the file size; use the downloader's own figure if it ever reports one.
     format!(
@@ -1334,6 +1495,24 @@ fn main() {
 #[cfg(test)]
 mod ui_tests {
     use super::*;
+    #[test]
+    fn sessions_list_pages_and_resets_on_new_results() {
+        let mut list = Sessions::new();
+        let items: Vec<_> = (0..12)
+            .map(|i| serde_json::json!({"id": format!("session-{i:04}"), "title": "t", "when": "", "cwd": "p"}))
+            .collect();
+        list.loading = true;
+        list.event(jobs::Event::Sessions(items.into()));
+        list.event(jobs::Event::Done(true));
+        assert!(!list.loading);
+        assert_eq!(list.pages(), 3);
+        list.page = 2;
+        list.event(jobs::Event::Sessions(serde_json::json!([])));
+        assert_eq!((list.page, list.pages()), (0, 1));
+        list.event(jobs::Event::Error("first".into()));
+        list.event(jobs::Event::Error("summary".into()));
+        assert_eq!(list.error.as_deref(), Some("first"));
+    }
     fn app() -> App {
         static HOME: std::sync::Once = std::sync::Once::new();
         // SAFETY: set once, before any handler under test saves; handlers persist settings
