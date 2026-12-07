@@ -216,12 +216,15 @@ pub fn segment(ui: &mut Ui, selected: bool, title: &str, text: &str) -> Response
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.set_min_height(SEGMENT_HEIGHT);
-                ui.label(
-                    RichText::new(title)
-                        .strong()
-                        .color(if selected { ACCENT } else { TEXT }),
-                );
-                ui.label(caption(text));
+                // ui.columns() lays out justified, which would also justify wrapped text.
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.label(RichText::new(title).strong().color(if selected {
+                        ACCENT
+                    } else {
+                        TEXT
+                    }));
+                    ui.label(caption(text));
+                });
             });
     })
     .response
