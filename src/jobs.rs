@@ -21,7 +21,7 @@ pub enum Event {
     Update(updater::Update),
     UpdateStatus(String),
 }
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     Install,
     Inspect,
@@ -130,7 +130,10 @@ pub fn start(
             };
             let _ = reader.join();
             let _ = errors.join();
-            anyhow::ensure!(status.success(), "Операция не завершена; подробности выше.");
+            anyhow::ensure!(
+                status.success(),
+                "Операция не завершена; подробности в журнале."
+            );
             Ok(())
         })();
         let success = result.is_ok();

@@ -2,9 +2,11 @@
 mod bootstrap;
 mod config;
 mod jobs;
+mod theme;
 mod updater;
 
-use eframe::egui::{self, Color32, RichText};
+use config::Mode;
+use eframe::egui::{self, Color32, Label, RichText};
 use std::{
     sync::{
         Arc,
@@ -13,17 +15,33 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use theme::{L, S, XL};
 
-const ACCENT: Color32 = Color32::from_rgb(174, 237, 125);
-const MUTED: Color32 = Color32::from_rgb(150, 159, 169);
+const PAGES: [&str; 4] = ["Главная", "Настройки", "Обновления", "Журнал"];
+/// Status key, tile name and the state shown when the component is not ready.
+const TILES: [(&str, &str, &str); 4] = [
+    ("qwen", "Qwen Code", "Не установлен"),
+    ("lmstudio", "LM Studio", "Не установлена"),
+    ("gateway", "Гейтвей", "Не запущен"),
+    ("model", "Модель", "Не скачана"),
+];
+const MODEL_DOWNLOAD: &str = "Загрузка модели";
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Debug)]
 enum WizardStep {
-    Key,
+    Mode,
+    Access,
     Workspace,
     Install,
     Ready,
 }
+const STEPS: [(WizardStep, &str); 5] = [
+    (WizardStep::Mode, "Режим"),
+    (WizardStep::Access, "Доступ"),
+    (WizardStep::Workspace, "Папка"),
+    (WizardStep::Install, "Установка"),
+    (WizardStep::Ready, "Готово"),
+];
 
 struct App {
     settings: config::Settings,
@@ -37,12 +55,16 @@ struct App {
     progress: (String, f32),
     status: serde_json::Value,
     logs: Vec<String>,
-    error: Option<String>,
+    /// Message and the job that failed, if retrying makes sense.
+    error: Option<(String, Option<jobs::Action>)>,
     update: Option<updater::Update>,
     update_message: String,
     next_update: Instant,
     wizard: Option<WizardStep>,
     active_action: Option<jobs::Action>,
+    /// Started on the next frame; handlers queue jobs here instead of spawning them.
+    pending: Option<jobs::Action>,
+    mode_note: bool,
     update_tx: mpsc::Sender<jobs::Event>,
     update_rx: mpsc::Receiver<jobs::Event>,
     update_checking: bool,
@@ -51,47 +73,37 @@ struct App {
 }
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut style = (*cc.egui_ctx.style()).clone();
-        style.visuals = egui::Visuals::dark();
-        style.visuals.panel_fill = Color32::from_rgb(18, 22, 27);
-        style.visuals.window_fill = Color32::from_rgb(25, 30, 36);
-        style.visuals.selection.bg_fill = Color32::from_rgb(57, 79, 49);
-        style.spacing.item_spacing = egui::vec2(12., 12.);
-        style.spacing.button_padding = egui::vec2(16., 10.);
-        style
-            .text_styles
-            .insert(egui::TextStyle::Body, egui::FontId::proportional(16.));
-        style
-            .text_styles
-            .insert(egui::TextStyle::Button, egui::FontId::proportional(15.));
-        cc.egui_ctx.set_style(style);
+        theme::apply(&cc.egui_ctx);
         let (settings, secrets) = config::load();
-        Self::from_settings(settings, secrets)
+        let mut app = Self::from_settings(settings, secrets);
+        if app.wizard.is_none() {
+            app.refresh_status();
+        }
+        app
     }
-    fn from_settings(settings: config::Settings, secrets: config::Secrets) -> Self {
+    fn from_settings(settings: config::Settings, mut secrets: config::Secrets) -> Self {
+        let ready = settings.setup_completed && config::has_required_key(&settings, &mut secrets);
         let (tx, rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
         Self {
-            wizard: if settings.setup_completed && !secrets.qwen.trim().is_empty() {
-                None
-            } else {
-                Some(WizardStep::Key)
-            },
+            wizard: (!ready).then_some(WizardStep::Mode),
             active_action: None,
+            pending: None,
+            mode_note: false,
             update_tx,
             update_rx,
             update_checking: false,
             update_prompt: false,
             postponed_update: None,
             project: settings.workspace.clone(),
-            page: if secrets.qwen.is_empty() { 1 } else { 0 },
+            page: 0,
             settings,
             secrets,
             busy: false,
             cancel: Arc::new(AtomicBool::new(false)),
             tx,
             rx,
-            progress: ("Готов к настройке".into(), 0.),
+            progress: ("Готов к работе".into(), 0.),
             status: serde_json::json!({"local_editor": {"enabled": config::editor_enabled()}}),
             logs: vec![],
             error: None,
@@ -100,22 +112,37 @@ impl App {
             next_update: Instant::now() + Duration::from_secs(15),
         }
     }
-    fn log(&mut self, value: String) {
-        // Neither credentials nor HTTP request bodies belong in the UI log.
-        let mut clean = value;
-        for secret in [&self.secrets.qwen] {
+    /// Fills the status tiles, but never downloads the runtime unasked.
+    fn refresh_status(&mut self) {
+        if bootstrap::python().is_file() {
+            self.pending = Some(jobs::Action::Inspect);
+        }
+    }
+    fn redact(&self, mut text: String) -> String {
+        // Neither credentials nor HTTP request bodies belong in the UI.
+        for secret in self.secrets.all() {
             if !secret.is_empty() {
-                clean = clean.replace(secret, "[ключ скрыт]");
+                text = text.replace(secret, "[ключ скрыт]");
             }
         }
+        text
+    }
+    fn log(&mut self, value: String) {
+        let clean = self.redact(value);
         self.logs.push(clean);
         if self.logs.len() > 1000 {
             self.logs.drain(..200);
         }
     }
+    fn fail(&mut self, message: impl Into<String>) {
+        self.error = Some((message.into(), None));
+    }
     fn start(&mut self, action: jobs::Action) {
         if self.busy {
             return;
+        }
+        if matches!(action, jobs::Action::Configure | jobs::Action::Launch(_)) {
+            self.mode_note = false;
         }
         self.error = None;
         self.busy = true;
@@ -136,201 +163,444 @@ impl App {
                 self.log("Настройки сохранены на этом компьютере.".into());
                 self.progress.0 = "Настройки сохранены".into();
             }
-            Err(e) => self.error = Some(e.to_string()),
+            Err(e) => self.fail(e.to_string()),
         }
     }
-    fn card(ui: &mut egui::Ui, title: &str, detail: &str, ready: Option<bool>) {
-        egui::Frame::new()
-            .fill(Color32::from_rgb(28, 33, 40))
-            .corner_radius(12)
-            .inner_margin(18)
-            .show(ui, |ui| {
-                ui.set_min_width((ui.available_width() - 36.).max(100.));
-                ui.horizontal(|ui| {
-                    let color = match ready {
-                        Some(true) => ACCENT,
-                        Some(false) => Color32::from_rgb(229, 181, 105),
-                        None => MUTED,
-                    };
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(10., 10.), egui::Sense::hover());
-                    ui.painter().circle_filled(rect.center(), 4., color);
-                    ui.label(RichText::new(title).size(17.).strong());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(match ready {
-                                Some(true) => "ГОТОВО",
-                                Some(false) => "НУЖНА НАСТРОЙКА",
-                                None => "НЕ ПРОВЕРЕНО",
-                            })
-                            .size(11.)
-                            .color(color),
-                        );
-                    });
-                });
-                ui.add(egui::Label::new(RichText::new(detail).size(13.).color(MUTED)).truncate())
-                    .on_hover_text(detail);
-            });
+    /// Persists the mode at once; Qwen is reconfigured now or, while a job runs, at the next launch.
+    fn set_mode(&mut self, mode: Mode) {
+        let previous = std::mem::replace(&mut self.settings.mode, mode);
+        if previous == mode {
+            return;
+        }
+        if let Err(error) = config::save(&self.settings, &self.secrets) {
+            self.settings.mode = previous;
+            self.fail(error.to_string());
+        } else if self.busy {
+            self.mode_note = true;
+        } else {
+            self.pending = Some(jobs::Action::Configure);
+        }
     }
-    fn overview(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Рабочее окружение").size(30.).strong());
-        ui.label(
-            RichText::new(
-                "Облачный Qwen для задач. Локальный Qwen для правки отклонённых промптов.",
-            )
-            .color(MUTED),
-        );
-        ui.add_space(8.);
-        let components = [
-            (
-                "qwen",
-                "Qwen Code",
-                "Официальная standalone-версия с Node.js",
+    fn set_provider(&mut self, id: &str) {
+        if self.settings.provider != id {
+            self.settings.provider = id.into();
+            self.settings.cloud_model = config::providers()[id]["defaultModel"]
+                .as_str()
+                .unwrap_or_default()
+                .into();
+        }
+    }
+    fn local_model(&self) -> serde_json::Value {
+        config::local_models()["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|model| model["id"] == self.settings.local_model.as_str())
+            .cloned()
+            .unwrap_or_default()
+    }
+    /// Dot color, state and detail lines of a main-screen status tile.
+    fn tile(&self, key: &str, not_ready: &str) -> (Color32, String, Vec<String>) {
+        let item = &self.status[key];
+        if self.settings.mode == Mode::Cloud && matches!(key, "lmstudio" | "model") {
+            return (theme::TEXT_MUTED, "Не нужна в этом режиме".into(), vec![]);
+        }
+        if key != "model" {
+            let (color, state) = match item["ready"].as_bool() {
+                Some(true) => (theme::ACCENT, "Готово"),
+                Some(false) => (theme::WARNING, not_ready),
+                None => (theme::TEXT_MUTED, "Не проверено"),
+            };
+            let detail = item["detail"].as_str().map(String::from);
+            return (color, state.into(), detail.into_iter().collect());
+        }
+        let (color, state) = if self.busy && self.progress.0.starts_with(MODEL_DOWNLOAD) {
+            let percent = self.progress.1 * 100.;
+            (theme::ACCENT, format!("Скачивается {percent:.0} %"))
+        } else {
+            let (color, state) = match item["state"].as_str() {
+                Some("loaded") => (theme::ACCENT, "Загружена"),
+                Some("downloaded") => (theme::ACCENT, "Скачана, выгружена"),
+                Some("missing") => (theme::WARNING, not_ready),
+                Some("unavailable") => (theme::DANGER, "Недоступна: SHA-256 не закреплён"),
+                _ => (theme::TEXT_MUTED, "Не проверено"),
+            };
+            (color, state.to_string())
+        };
+        let local = self.local_model();
+        let title = item["title"].as_str().or(local["title"].as_str());
+        let mut lines = vec![title.unwrap_or(&self.settings.local_model).to_string()];
+        if let (Some(cpu), Some(total @ 1..)) = (
+            item["cpuExpertLayers"].as_u64(),
+            item["expertLayers"].as_u64(),
+        ) {
+            lines.push(format!("Эксперты MoE на CPU: {cpu} из {total}"));
+        }
+        (color, state, lines)
+    }
+    /// Where Qwen's requests go in the current mode.
+    fn route_hint(&self) -> String {
+        let local = self.local_model();
+        let local = local["title"]
+            .as_str()
+            .unwrap_or(&self.settings.local_model);
+        let providers = config::providers();
+        let provider = providers[self.settings.provider.as_str()]["title"]
+            .as_str()
+            .unwrap_or(&self.settings.provider);
+        let model = match self.settings.cloud_model.as_str() {
+            "" => "не указана",
+            model => model,
+        };
+        match self.settings.mode {
+            Mode::Local => format!(
+                "Запросы обрабатывает локальная модель {local}, контекст {} тыс. токенов.",
+                self.settings.local_context / 1024
             ),
-            (
-                "lmstudio",
-                "LM Studio",
-                "Использует установленную LM Studio или устанавливает llmster",
+            Mode::Cloud => format!("Запросы идут к провайдеру {provider}, модель {model}."),
+            Mode::Gateway => format!(
+                "Запросы идут к провайдеру {provider}, модель {model}. Отклонённые промпты правит {local}."
             ),
-            (
-                "model",
-                "Локальный редактор",
-                "Huihui Qwen3.8 27B · abliterated · Q4_K · 16.8 GB",
-            ),
-            (
-                "gateway",
-                "Гейтвей",
-                "HTTP 400 → правка текста → повторный запрос в облако",
-            ),
-            (
-                "python",
-                "Встроенный Python",
-                "Устанавливается автоматически; системный Python не нужен",
-            ),
-        ];
-        egui::Grid::new("components")
-            .num_columns(2)
-            .spacing([12., 12.])
-            .show(ui, |ui| {
-                for (index, (key, name, fallback)) in components.iter().enumerate() {
-                    ui.vertical(|ui| {
-                        ui.set_width(
-                            (ui.available_width() / if index % 2 == 0 { 2. } else { 1. } - 6.)
-                                .max(290.),
-                        );
-                        Self::card(
-                            ui,
-                            name,
-                            self.status[*key]["detail"].as_str().unwrap_or(fallback),
-                            self.status[*key]["ready"].as_bool(),
-                        );
+        }
+    }
+    /// Large segmented switch; returns the mode the user clicked.
+    fn mode_switch(ui: &mut egui::Ui, current: Mode) -> Option<Mode> {
+        let mut chosen = None;
+        ui.columns(Mode::ALL.len(), |columns| {
+            for (ui, mode) in columns.iter_mut().zip(Mode::ALL) {
+                let text = match mode {
+                    Mode::Gateway => "Облако и локальная правка отклонённых промптов",
+                    Mode::Cloud => "Без локальной правки; ключи остаются в гейтвее",
+                    Mode::Local => "Все задачи выполняет локальная модель",
+                };
+                if theme::segment(ui, current == mode, mode.title(), text).clicked() {
+                    chosen = Some(mode);
+                }
+            }
+        });
+        chosen
+    }
+    fn tiles(&self, ui: &mut egui::Ui) {
+        let per_row = if ui.available_width() >= theme::TILE_ROW_WIDTH {
+            4
+        } else {
+            2
+        };
+        for row in TILES.chunks(per_row) {
+            ui.columns(per_row, |columns| {
+                for (ui, (key, name, not_ready)) in columns.iter_mut().zip(row) {
+                    let (color, state, lines) = self.tile(key, not_ready);
+                    theme::card(ui, |ui| {
+                        ui.set_min_height(theme::TILE_HEIGHT);
+                        ui.horizontal(|ui| {
+                            theme::dot(ui, color);
+                            ui.add(Label::new(RichText::new(*name).strong()).truncate());
+                        });
+                        ui.add(Label::new(RichText::new(state).color(color)).truncate());
+                        for line in lines {
+                            ui.add(Label::new(theme::caption(line)).truncate());
+                        }
                     });
-                    if index % 2 == 1 {
-                        ui.end_row();
-                    }
                 }
             });
-        ui.add_space(8.);
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(
-                    !self.busy,
-                    egui::Button::new(
-                        RichText::new("Установить / восстановить").color(Color32::BLACK),
+        }
+    }
+    fn home(&mut self, ui: &mut egui::Ui) {
+        theme::header(ui, "Главная", "");
+        let installed = self.status["qwen"]["ready"].as_bool() == Some(true);
+        let installing = self.busy && self.active_action == Some(jobs::Action::Install);
+        if installed || installing {
+            ui.label("Папка проекта");
+            let (_, launch) = egui::Sides::new().shrink_left().show(
+                ui,
+                |ui| {
+                    ui.add(
+                        theme::input(&mut self.project)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Путь к папке проекта"),
                     )
-                    .fill(ACCENT),
-                )
-                .clicked()
-            {
-                self.start(jobs::Action::Install);
+                },
+                |ui| {
+                    ui.add_enabled(!self.busy, theme::primary("Запустить Qwen в терминале"))
+                        .clicked()
+                },
+            );
+            if launch {
+                self.start(jobs::Action::Launch(self.project.clone()));
             }
+        } else if self.busy {
+            theme::loading(ui, &self.progress.0);
+        } else if theme::empty_state(
+            ui,
+            "Окружение не установлено",
+            "Установите Qwen Code и компоненты выбранного режима. Уже установленное используется повторно.",
+            Some("Установить окружение"),
+        ) {
+            self.start(jobs::Action::Install);
+        }
+
+        theme::section(ui, "Режим работы");
+        if let Some(mode) = Self::mode_switch(ui, self.settings.mode) {
+            self.set_mode(mode);
+        }
+        ui.label(self.route_hint());
+        if !config::has_required_key(&self.settings, &mut self.secrets) {
+            theme::callout(
+                ui,
+                "Для этого режима нужен ключ облачного провайдера. Добавьте его в настройках.",
+                theme::WARNING,
+                theme::WARNING_DIM,
+            );
+            if ui.button("Открыть настройки").clicked() {
+                self.page = 1;
+            }
+        }
+        ui.label(theme::caption(if self.mode_note {
+            "Идёт другая операция, поэтому новый режим применится при следующем запуске Qwen. Открытые терминалы остаются в прежнем режиме."
+        } else {
+            "Уже открытые терминалы остаются в прежнем режиме."
+        }));
+
+        theme::section(ui, "Состояние");
+        self.tiles(ui);
+        ui.horizontal(|ui| {
             if ui
                 .add_enabled(!self.busy, egui::Button::new("Проверить состояние"))
                 .clicked()
             {
                 self.start(jobs::Action::Inspect);
             }
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("Установить / восстановить"))
+                .clicked()
+            {
+                self.start(jobs::Action::Install);
+            }
         });
-        ui.label(RichText::new("Модель загружается только для правки промпта и выгружается после неё. При простое — автоматическая выгрузка через 60 секунд.").size(13.).color(MUTED));
-        let editor_enabled = self.status["local_editor"]["enabled"]
+
+        if self.settings.mode == Mode::Cloud {
+            return;
+        }
+        let editor = self.settings.mode == Mode::Gateway;
+        theme::section(
+            ui,
+            if editor {
+                "Локальный редактор"
+            } else {
+                "Локальная модель"
+            },
+        );
+        ui.label(theme::caption(if editor {
+            "Модель загружается только для правки отклонённого промпта и выгружается после неё; при простое через 60 секунд."
+        } else {
+            "Модель загружается при старте сессии Qwen и остаётся в памяти до её завершения."
+        }));
+        let enabled = self.status["local_editor"]["enabled"]
             .as_bool()
             .unwrap_or(true);
         ui.horizontal(|ui| {
+            let stop = if editor {
+                "Остановить и выгрузить редактор"
+            } else {
+                "Остановить и выгрузить модель"
+            };
             if ui
-                .add_enabled(
-                    !self.busy,
-                    egui::Button::new("Остановить и выгрузить редактор"),
-                )
+                .add_enabled(!self.busy, egui::Button::new(stop))
                 .clicked()
             {
                 self.start(jobs::Action::StopLocal);
             }
-            if !editor_enabled
+            let resume = if editor {
+                "Включить редактор"
+            } else {
+                "Включить модель"
+            };
+            if !enabled
                 && ui
-                    .add_enabled(!self.busy, egui::Button::new("Включить редактор"))
+                    .add_enabled(!self.busy, egui::Button::new(resume))
                     .clicked()
             {
                 self.start(jobs::Action::ResumeLocal);
             }
         });
-        if !editor_enabled {
-            ui.label(RichText::new("Редактор остановлен. Облачный Qwen доступен; правка отклонённых промптов возобновится после включения редактора.").size(13.).color(MUTED));
-        }
-        ui.separator();
-        ui.label(RichText::new("Открыть проект").size(20.).strong());
-        ui.add(
-            egui::TextEdit::singleline(&mut self.project)
-                .desired_width(f32::INFINITY)
-                .hint_text("Путь к папке проекта"),
-        );
-        if ui
-            .add_enabled(
-                !self.busy,
-                egui::Button::new("Запустить Qwen в терминале  →"),
-            )
-            .clicked()
-        {
-            self.start(jobs::Action::Launch(self.project.clone()));
+        if !enabled {
+            ui.label(theme::caption(if editor {
+                "Редактор остановлен. Облачный Qwen работает; правка отклонённых промптов возобновится после включения."
+            } else {
+                "Модель остановлена и не загрузится, пока вы её не включите."
+            }));
         }
     }
-    fn settings(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Настройка").size(30.).strong());
-        ui.label("QwenCloud · Token Plan API Key");
+    fn provider_ui(&mut self, ui: &mut egui::Ui) {
+        let providers = config::providers();
+        let mut presets: Vec<_> = providers.as_object().into_iter().flatten().collect();
+        presets.sort_by(|a, b| a.1["title"].as_str().cmp(&b.1["title"].as_str()));
+        let width = theme::field_width(ui);
+        let mut chosen = None;
+        egui::ComboBox::from_id_salt("provider")
+            .width(width)
+            .selected_text(
+                providers[self.settings.provider.as_str()]["title"]
+                    .as_str()
+                    .unwrap_or_default(),
+            )
+            .show_ui(ui, |ui| {
+                for (id, preset) in &presets {
+                    let title = preset["title"].as_str().unwrap_or(id);
+                    if ui
+                        .selectable_label(self.settings.provider == **id, title)
+                        .clicked()
+                    {
+                        chosen = Some(id.to_string());
+                    }
+                }
+            });
+        if let Some(id) = chosen {
+            self.set_provider(&id);
+        }
+        let preset = &providers[self.settings.provider.as_str()];
+        let text = |key: &str| preset[key].as_str().unwrap_or_default();
+        // Kitani sends project code to third-party nodes; that must not read as fine print.
+        if self.settings.provider == "kitani" {
+            theme::callout(ui, text("hint"), theme::WARNING, theme::WARNING_DIM);
+        } else {
+            ui.label(theme::caption(text("hint")));
+        }
+        ui.label("Модель");
+        if self.settings.provider == "custom" {
+            ui.add(
+                theme::input(&mut self.settings.cloud_model)
+                    .desired_width(width)
+                    .hint_text("Идентификатор модели на сервере"),
+            );
+            ui.label("Адрес сервера");
+            ui.add(
+                theme::input(&mut self.settings.custom_base_url)
+                    .desired_width(width)
+                    .hint_text("https://example.com/v1"),
+            );
+            if !self.settings.custom_base_url.trim().is_empty()
+                && let Err(error) = config::validate_custom_url(&self.settings.custom_base_url)
+            {
+                ui.label(
+                    RichText::new(error.to_string())
+                        .size(theme::CAPTION)
+                        .color(theme::DANGER),
+                );
+            }
+        } else {
+            egui::ComboBox::from_id_salt("cloud_model")
+                .width(width)
+                .selected_text(self.settings.cloud_model.as_str())
+                .show_ui(ui, |ui| {
+                    let models = preset["models"].as_array().into_iter().flatten();
+                    for model in models.filter_map(|model| model.as_str()) {
+                        ui.selectable_value(&mut self.settings.cloud_model, model.into(), model);
+                    }
+                });
+        }
+        ui.label(text("keyLabel"));
         ui.add(
-            egui::TextEdit::singleline(&mut self.secrets.qwen)
+            theme::input(self.secrets.get_mut(text("secret")))
                 .password(true)
-                .desired_width(f32::INFINITY)
-                .hint_text("Вставьте свой ключ Qwen"),
+                .desired_width(width)
+                .hint_text("Вставьте ключ"),
         );
-        if ui
-            .small_button("Подхватить ключ из установленного Qwen")
-            .clicked()
+        if self.settings.provider == "qwencloud"
+            && ui
+                .small_button("Подхватить ключ из установленного Qwen")
+                .clicked()
         {
             match config::import_qwen_key() {
                 Some(key) => {
                     self.secrets.qwen = key;
+                    self.error = None;
                     self.log("Ключ импортирован. Сохраните настройки.".into());
                 }
-                None => self.error = Some("Сохранённый ключ Qwen не найден.".into()),
+                None => self.fail("Сохранённый ключ Qwen не найден."),
             }
         }
-        ui.label(
-            RichText::new(if cfg!(windows) {
-                "Ключ хранится локально, зашифрован средствами Windows для вашего пользователя."
-            } else {
-                "Ключ хранится локально: каталог 0700, файл 0600."
-            })
-            .size(13.)
-            .color(MUTED),
-        );
-        ui.separator();
-        ui.label("Рабочая папка и кэш");
-        ui.add(
-            egui::TextEdit::singleline(&mut self.settings.workspace).desired_width(f32::INFINITY),
-        );
+        ui.label(theme::caption(if cfg!(windows) {
+            "Ключ хранится только на этом компьютере и зашифрован средствами Windows для вашего пользователя."
+        } else {
+            "Ключ хранится только на этом компьютере: каталог 0700, файл 0600."
+        }));
+    }
+    fn local_model_ui(&mut self, ui: &mut egui::Ui, with_context: bool) {
+        let width = theme::field_width(ui);
+        let model = self.local_model();
+        egui::ComboBox::from_id_salt("local_model")
+            .width(width)
+            .truncate()
+            .selected_text(
+                model["title"]
+                    .as_str()
+                    .unwrap_or(&self.settings.local_model),
+            )
+            .show_ui(ui, |ui| {
+                ui.set_max_width(width);
+                for (id, label, note, pinned) in local_choices() {
+                    let item = egui::Button::selectable(self.settings.local_model == id, label);
+                    if ui.add_enabled(pinned, item).clicked() {
+                        self.settings.local_model = id;
+                    }
+                    ui.label(theme::caption(note));
+                }
+            });
+        ui.label(theme::caption(model["note"].as_str().unwrap_or_default()));
+        if let Some(size) = model["sizeBytes"].as_f64() {
+            ui.label(theme::caption(disk_text(size)));
+        }
+        if with_context {
+            ui.horizontal(|ui| {
+                ui.label("Контекст");
+                for context in config::LOCAL_CONTEXTS {
+                    let label = format!("{} тыс. токенов", context / 1024);
+                    ui.selectable_value(&mut self.settings.local_context, context, label);
+                }
+            });
+        }
+        if model["gated"].as_bool() == Some(true) {
+            ui.label("Токен Hugging Face");
+            ui.add(
+                theme::input(&mut self.secrets.hf)
+                    .password(true)
+                    .desired_width(width)
+                    .hint_text("hf_…"),
+            );
+            ui.label(theme::caption(
+                "Модель в закрытом репозитории: примите её условия на huggingface.co и создайте токен с правом чтения.",
+            ));
+        }
+    }
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
+        theme::header(ui, "Настройки", "");
+        theme::section(ui, "Режим работы");
+        if let Some(mode) = Self::mode_switch(ui, self.settings.mode) {
+            self.set_mode(mode);
+        }
+        theme::section(ui, "Облачный провайдер");
+        if self.settings.mode == Mode::Local {
+            ui.label(theme::caption(
+                "В режиме «Локально» облачный провайдер не используется.",
+            ));
+        }
+        self.provider_ui(ui);
+        theme::section(ui, "Локальная модель");
+        if self.settings.mode == Mode::Cloud {
+            ui.label(theme::caption(
+                "В режиме «Облако напрямую» локальная модель не используется.",
+            ));
+        }
+        self.local_model_ui(ui, true);
+        theme::section(ui, "Рабочая папка");
+        ui.label(theme::caption(
+            "Папка для проектов, временных файлов и кэша.",
+        ));
+        let width = theme::field_width(ui);
+        ui.add(theme::input(&mut self.settings.workspace).desired_width(width));
+        theme::section(ui, "Запуск");
         ui.horizontal(|ui| {
-            ui.label("Облачная модель");
-            Self::model_select(ui, &mut self.settings.cloud_model);
             ui.label("Порт гейтвея");
             ui.add(egui::DragValue::new(&mut self.settings.gateway_port).range(1025..=65535));
         });
@@ -338,12 +608,10 @@ impl App {
             &mut self.settings.yolo,
             "Запускать с --approval-mode=yolo (как в командной инструкции)",
         );
+        ui.add_space(L);
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(
-                    !self.busy,
-                    egui::Button::new("Сохранить").fill(Color32::from_rgb(57, 79, 49)),
-                )
+                .add_enabled(!self.busy, theme::primary("Сохранить"))
                 .clicked()
             {
                 self.save();
@@ -355,18 +623,19 @@ impl App {
                 self.start(jobs::Action::Configure);
             }
         });
-        ui.add_space(8.);
-        ui.label(
-            RichText::new(format!("Данные приложения: {}", config::home().display()))
-                .size(12.)
-                .color(MUTED),
-        );
+        ui.label(theme::caption(format!(
+            "Данные приложения: {}",
+            config::home().display()
+        )));
     }
-    fn updates(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.label(RichText::new("Обновления").size(30.).strong());
-        ui.label(format!("Установлена версия {}", env!("CARGO_PKG_VERSION")));
+    fn updates(&mut self, ui: &mut egui::Ui) {
+        theme::header(
+            ui,
+            "Обновления",
+            &format!("Установлена версия {}", env!("CARGO_PKG_VERSION")),
+        );
         ui.hyperlink_to(
-            "Supa-Doge/supa-dev · GitHub Releases",
+            "Supa-Doge/supa-dev на GitHub Releases",
             "https://github.com/Supa-Doge/supa-dev/releases",
         );
         ui.label(&self.update_message);
@@ -379,36 +648,70 @@ impl App {
         {
             self.check_updates();
         }
-        if let Some(update) = self.update.clone() {
-            ui.label(RichText::new(format!("Доступна версия {}", update.version)).color(ACCENT));
-            if update.path.is_some() {
-                if ui
-                    .add_enabled(
-                        !self.busy,
-                        egui::Button::new("Обновиться").fill(Color32::from_rgb(57, 79, 49)),
-                    )
+        if let Some(update) = &self.update {
+            ui.label(
+                RichText::new(format!("Доступна версия {}", update.version)).color(theme::ACCENT),
+            );
+            if update.path.is_some()
+                && ui
+                    .add_enabled(!self.busy, theme::primary("Обновиться"))
                     .clicked()
-                {
-                    self.update_prompt = true;
-                }
+            {
+                self.update_prompt = true;
             }
         }
-        let _ = ctx;
     }
-    fn model_select(ui: &mut egui::Ui, selected: &mut String) {
-        let manifest: serde_json::Value =
-            serde_json::from_str(include_str!("../backend/config/gateway.json"))
-                .expect("model catalog");
-        egui::ComboBox::from_id_salt("cloud_model")
-            .selected_text(selected.as_str())
-            .width(240.)
-            .show_ui(ui, |ui| {
-                if let Some(models) = manifest["cloudModels"].as_array() {
-                    for model in models.iter().filter_map(|item| item.as_str()) {
-                        ui.selectable_value(selected, model.to_string(), model);
-                    }
+    fn log_page(&self, ui: &mut egui::Ui) {
+        theme::header(ui, "Журнал", "Ключи и тела запросов сюда не попадают.");
+        if self.logs.is_empty() {
+            theme::empty_state(
+                ui,
+                "Журнал пуст",
+                "Здесь появятся сообщения установки, проверки и запуска.",
+                None,
+            );
+            return;
+        }
+        if ui.button("Скопировать журнал").clicked() {
+            ui.ctx().copy_text(self.logs.join("\n"));
+        }
+        theme::card(ui, |ui| {
+            for line in &self.logs {
+                ui.label(RichText::new(line).monospace());
+            }
+        });
+    }
+    fn error_ui(&mut self, ui: &mut egui::Ui) {
+        let Some((text, retry)) = self.error.clone() else {
+            return;
+        };
+        let title = match &retry {
+            Some(jobs::Action::Install) => "Установка не завершена",
+            Some(jobs::Action::Inspect) => "Не удалось проверить состояние",
+            Some(jobs::Action::Configure) => "Настройки не применены к Qwen",
+            Some(jobs::Action::StopLocal) => "Модель не выгружена",
+            Some(jobs::Action::ResumeLocal) => "Локальная модель не включена",
+            Some(jobs::Action::Launch(_)) => "Qwen не запущен",
+            _ => "Действие не выполнено",
+        };
+        let mut actions = vec![];
+        if retry.is_some() && !self.busy {
+            actions.push("Повторить");
+        }
+        if retry.is_some() && self.wizard.is_none() {
+            actions.push("Журнал");
+        }
+        actions.push("Закрыть");
+        match theme::error_card(ui, title, &text, &actions).map(|index| actions[index]) {
+            Some("Повторить") => {
+                if let Some(action) = retry {
+                    self.start(action);
                 }
-            });
+            }
+            Some("Журнал") => self.page = 3,
+            Some(_) => self.error = None,
+            None => {}
+        }
     }
     fn finish_setup(&mut self) {
         self.settings.setup_completed = true;
@@ -418,26 +721,38 @@ impl App {
                 self.page = 0;
                 self.error = None;
                 self.next_update = Instant::now() + Duration::from_secs(2);
+                self.refresh_status();
             }
             Err(error) => {
                 self.settings.setup_completed = false;
-                self.error = Some(error.to_string());
+                self.fail(error.to_string());
             }
+        }
+    }
+    fn can_continue(&mut self) -> bool {
+        match self.wizard {
+            Some(WizardStep::Access) => config::has_required_key(&self.settings, &mut self.secrets),
+            Some(WizardStep::Workspace) => !self.settings.workspace.trim().is_empty(),
+            _ => true,
         }
     }
     fn advance_wizard(&mut self) {
         let next = match self.wizard {
-            Some(WizardStep::Key) => {
-                if self.secrets.qwen.trim().is_empty() {
-                    self.error = Some("Введите ключ Qwen, чтобы продолжить.".into());
+            Some(WizardStep::Mode) => WizardStep::Access,
+            Some(WizardStep::Access) => {
+                let key = self
+                    .secrets
+                    .get_mut(&config::provider_secret(&self.settings.provider));
+                *key = key.trim().to_string();
+                if !self.can_continue() {
+                    self.fail("Введите ключ провайдера, чтобы продолжить.");
                     return;
                 }
-                self.secrets.qwen = self.secrets.qwen.trim().to_string();
                 WizardStep::Workspace
             }
             Some(WizardStep::Workspace) => {
-                if self.settings.workspace.trim().is_empty() {
-                    self.error = Some("Укажите рабочую папку.".into());
+                if !self.can_continue() {
+                    self.fail("Укажите рабочую папку.");
                     return;
                 }
                 self.project = self.settings.workspace.clone();
@@ -450,168 +765,147 @@ impl App {
                 self.wizard = Some(next);
                 self.error = None;
             }
-            Err(error) => self.error = Some(error.to_string()),
+            Err(error) => self.fail(error.to_string()),
         }
     }
     fn wizard_ui(&mut self, ui: &mut egui::Ui) {
         let Some(step) = self.wizard else {
             return;
         };
-        ui.add_space(20.);
-        ui.label(
-            RichText::new("Добро пожаловать в Supa Dev")
-                .size(30.)
-                .strong(),
+        let current = step as usize;
+        theme::header(
+            ui,
+            "Добро пожаловать в Supa Dev",
+            "Подготовим Qwen к работе за несколько шагов.",
         );
-        ui.label(RichText::new("Подготовим Qwen к работе за несколько шагов.").color(MUTED));
-        ui.add_space(20.);
-        ui.horizontal(|ui| {
-            for (index, label) in ["1  Ключ Qwen", "2  Рабочая папка", "3  Окружение"]
-                .iter()
-                .enumerate()
-            {
-                let current = match step {
-                    WizardStep::Key => 0,
-                    WizardStep::Workspace => 1,
-                    _ => 2,
-                };
-                ui.label(RichText::new(*label).color(if index == current {
-                    ACCENT
+        ui.horizontal_wrapped(|ui| {
+            for (index, (_, label)) in STEPS.iter().enumerate() {
+                let (color, fill) = if index == current {
+                    (theme::ACCENT, theme::ACCENT_DIM)
+                } else if index < current {
+                    (theme::TEXT, theme::SURFACE_RAISED)
                 } else {
-                    MUTED
-                }));
-                if index < 2 {
-                    ui.label(RichText::new("—").color(MUTED));
-                }
+                    (theme::TEXT_MUTED, theme::SURFACE)
+                };
+                theme::pill(ui, &format!("{}. {label}", index + 1), color, fill);
             }
         });
-        ui.add_space(28.);
+        let mode = self.settings.mode;
         match step {
-            WizardStep::Key => {
-                ui.heading("Введите ключ Qwen");
-                ui.label("QwenCloud · Token Plan API Key");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.secrets.qwen)
-                        .password(true)
-                        .desired_width(560.)
-                        .hint_text("Вставьте API-ключ"),
-                );
-                ui.label(RichText::new("Ключ сохраняется только на этом компьютере. Его можно изменить в настройках.").color(MUTED).size(14.));
-                if ui
-                    .small_button("Использовать ключ из установленного Qwen")
-                    .clicked()
-                {
-                    match config::import_qwen_key() {
-                        Some(key) => {
-                            self.secrets.qwen = key;
-                            self.error = None;
-                        }
-                        None => self.error = Some("Сохранённый ключ Qwen не найден.".into()),
-                    }
+            WizardStep::Mode => {
+                theme::section(ui, "Как будет работать Qwen?");
+                if let Some(mode) = Self::mode_switch(ui, mode) {
+                    self.settings.mode = mode;
                 }
-                ui.add_space(20.);
-                if ui
-                    .add_enabled(
-                        !self.secrets.qwen.trim().is_empty(),
-                        egui::Button::new(RichText::new("Продолжить").color(Color32::BLACK))
-                            .fill(ACCENT),
-                    )
-                    .clicked()
-                {
-                    self.advance_wizard();
+                ui.label(theme::caption(
+                    "Режим можно сменить позже на главном экране.",
+                ));
+            }
+            WizardStep::Access => {
+                if mode.needs_cloud_key() {
+                    theme::section(ui, "Облачный провайдер");
+                    self.provider_ui(ui);
+                }
+                if mode.needs_local_model() {
+                    theme::section(
+                        ui,
+                        if mode == Mode::Local {
+                            "Локальная модель"
+                        } else {
+                            "Модель для правки промптов"
+                        },
+                    );
+                    self.local_model_ui(ui, mode == Mode::Local);
                 }
             }
             WizardStep::Workspace => {
-                ui.heading("Где будем работать?");
-                ui.label("Папка для проектов, временных файлов и кэша");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.settings.workspace).desired_width(620.),
-                );
-                ui.add_space(8.);
-                ui.label("Облачная модель");
-                Self::model_select(ui, &mut self.settings.cloud_model);
-                ui.label(
-                    RichText::new("Для каждого запуска можно выбрать отдельную папку проекта.")
-                        .color(MUTED)
-                        .size(14.),
-                );
-                ui.add_space(20.);
-                ui.horizontal(|ui| {
-                    if ui.button("Назад").clicked() {
-                        self.wizard = Some(WizardStep::Key);
-                        self.error = None;
-                    }
-                    if ui
-                        .add_enabled(
-                            !self.settings.workspace.trim().is_empty(),
-                            egui::Button::new(RichText::new("Продолжить").color(Color32::BLACK))
-                                .fill(ACCENT),
-                        )
-                        .clicked()
-                    {
-                        self.advance_wizard();
-                    }
-                });
+                theme::section(ui, "Где будем работать?");
+                ui.label(theme::caption(
+                    "Папка для проектов, временных файлов и кэша. Для каждого запуска можно выбрать отдельную папку проекта.",
+                ));
+                let width = theme::field_width(ui);
+                ui.add(theme::input(&mut self.settings.workspace).desired_width(width));
             }
-            WizardStep::Install => {
-                ui.heading("Подготовка окружения");
-                ui.label("Установим Qwen Code, LM Studio и локальный редактор промптов.");
-                ui.label(RichText::new("Уже установленные компоненты будут использованы повторно. Для новой модели потребуется скачать 16,8 ГБ; на время установки нужно до 34 ГБ свободного места.").color(MUTED).size(14.));
-                ui.add_space(16.);
-                if self.busy {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(&self.progress.0);
-                    });
-                    ui.add(
-                        egui::ProgressBar::new(self.progress.1.clamp(0., 1.))
-                            .fill(ACCENT)
-                            .animate(true),
-                    );
-                    if ui.button("Отменить установку").clicked() {
-                        self.cancel.store(true, Ordering::Relaxed);
-                    }
-                } else {
-                    ui.horizontal(|ui| {
-                        if ui.button("Назад").clicked() {
-                            self.wizard = Some(WizardStep::Workspace);
-                            self.error = None;
-                        }
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Установить окружение").color(Color32::BLACK),
-                                )
-                                .fill(ACCENT),
-                            )
-                            .clicked()
-                        {
-                            self.start(jobs::Action::Install);
-                        }
-                    });
-                    if ui
-                        .small_button("Установить позже — открыть приложение")
-                        .clicked()
-                    {
-                        self.finish_setup();
-                    }
-                }
-            }
+            WizardStep::Install => self.install_step(ui),
             WizardStep::Ready => {
-                ui.heading("Всё готово к работе");
-                ui.label("Откройте папку проекта и запускайте Qwen кнопкой в приложении.");
-                ui.add_space(20.);
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new("Начать работу").color(Color32::BLACK))
-                            .fill(ACCENT),
-                    )
-                    .clicked()
-                {
+                theme::section(ui, "Всё готово к работе");
+                ui.label("Выберите папку проекта и запустите Qwen кнопкой на главном экране.");
+                ui.add_space(L);
+                if ui.add(theme::primary("Начать работу")).clicked() {
                     self.finish_setup();
                 }
             }
         }
+    }
+    fn install_step(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "Установка окружения");
+        let model = self.local_model();
+        ui.label(if self.settings.mode.needs_local_model() {
+            format!(
+                "Установим Qwen Code, встроенный Python, гейтвей, LM Studio и модель {}.",
+                model["title"]
+                    .as_str()
+                    .unwrap_or(&self.settings.local_model)
+            )
+        } else {
+            "Установим Qwen Code, встроенный Python и гейтвей. LM Studio и локальная модель в этом режиме не нужны.".into()
+        });
+        if let Some(size) = model["sizeBytes"].as_f64()
+            && self.settings.mode.needs_local_model()
+        {
+            ui.label(theme::caption(disk_text(size)));
+        }
+        ui.label(theme::caption(
+            "Уже установленные компоненты используются повторно, прерванное скачивание продолжится.",
+        ));
+        ui.add_space(L);
+        if self.busy {
+            theme::loading(ui, &self.progress.0);
+            ui.add(
+                egui::ProgressBar::new(self.progress.1.clamp(0., 1.))
+                    .fill(theme::ACCENT)
+                    .animate(true),
+            );
+            if ui.button("Отменить установку").clicked() {
+                self.cancel.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Назад").clicked() {
+                self.wizard = Some(WizardStep::Workspace);
+                self.error = None;
+            }
+            if ui.add(theme::primary("Установить окружение")).clicked() {
+                self.start(jobs::Action::Install);
+            }
+        });
+        if ui
+            .small_button("Установить позже и открыть приложение")
+            .clicked()
+        {
+            self.finish_setup();
+        }
+    }
+    /// Back/Continue for the form steps, pinned to the bottom so it never scrolls away.
+    fn wizard_nav(&mut self, ui: &mut egui::Ui) {
+        let Some(step) = self.wizard else {
+            return;
+        };
+        let current = step as usize;
+        let can_continue = self.can_continue();
+        ui.horizontal(|ui| {
+            if current > 0 && ui.button("Назад").clicked() {
+                self.wizard = Some(STEPS[current - 1].0);
+                self.error = None;
+            }
+            if ui
+                .add_enabled(can_continue, theme::primary("Продолжить"))
+                .clicked()
+            {
+                self.advance_wizard();
+            }
+        });
     }
     fn check_updates(&mut self) {
         if self.update_checking {
@@ -681,34 +975,28 @@ impl App {
         let response = egui::Modal::new(egui::Id::new("update_confirmation"))
             .frame(
                 egui::Frame::popup(&ctx.style())
-                    .inner_margin(28)
-                    .corner_radius(14),
+                    .inner_margin(XL)
+                    .corner_radius(theme::RADIUS),
             )
             .show(ctx, |ui| {
-                ui.set_width(430.);
+                ui.set_width(theme::MODAL_WIDTH);
                 ui.label(
                     RichText::new("Найдено обновление. Обновиться?")
-                        .size(22.)
+                        .size(theme::TITLE)
                         .strong(),
                 );
                 ui.label(format!(
                     "Версия {} уже скачана. Приложение перезапустится.",
                     update.version
                 ));
-                ui.add_space(12.);
+                ui.add_space(S);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("Обновиться").color(Color32::BLACK))
-                                .fill(ACCENT),
-                        )
-                        .clicked()
-                    {
+                    if ui.add(theme::primary("Обновиться")).clicked() {
                         match updater::restart(&path) {
                             Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                             Err(e) => {
                                 self.update_prompt = false;
-                                self.error = Some(e.to_string());
+                                self.fail(e.to_string());
                             }
                         }
                     }
@@ -728,15 +1016,22 @@ impl eframe::App for App {
             match event {
                 jobs::Event::Log(value) => self.log(value),
                 jobs::Event::Progress(text, value) => {
-                    if self.progress.0 != text && !text.contains(" MB") {
+                    // Byte counters would flood the log; the first model-download tick is enough.
+                    let ticking = text.starts_with(MODEL_DOWNLOAD)
+                        && self.progress.0.starts_with(MODEL_DOWNLOAD);
+                    if self.progress.0 != text && !text.contains(" MB") && !ticking {
                         self.log(text.clone());
                     }
                     self.progress = (text, value);
                 }
                 jobs::Event::Status(value) => self.status = value,
                 jobs::Event::Error(value) => {
+                    let value = self.redact(value);
                     self.log(value.clone());
-                    self.error = Some(value);
+                    // The first error of a job is the specific one; the runner's summary follows it.
+                    if self.error.is_none() {
+                        self.error = Some((value, self.active_action.clone()));
+                    }
                 }
                 jobs::Event::Done(success) => self.operation_finished(success),
                 jobs::Event::Update(value) => {
@@ -746,101 +1041,122 @@ impl eframe::App for App {
                 jobs::Event::UpdateStatus(value) => self.update_message = value,
             }
         }
+        if let Some(action) = self.pending.take() {
+            self.start(action);
+        }
         while let Ok(event) = self.update_rx.try_recv() {
             self.update_event(event);
         }
         if self.wizard.is_none() && !self.update_checking && Instant::now() >= self.next_update {
             self.check_updates();
         }
-        egui::TopBottomPanel::bottom("progress").show(ctx, |ui| {
-            ui.add_space(6.);
-            ui.horizontal(|ui| {
-                if self.busy {
-                    ui.spinner();
-                }
-                ui.label(&self.progress.0);
-                if self.busy && ui.small_button("Отменить").clicked() {
+        egui::TopBottomPanel::bottom("progress")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::SURFACE)
+                    .inner_margin(egui::vec2(XL, S)),
+            )
+            .show(ctx, |ui| {
+                let busy = self.busy;
+                let text = self.progress.0.clone();
+                let update = self.update.is_some();
+                let (_, (cancel, open_update)) = egui::Sides::new().shrink_left().truncate().show(
+                    ui,
+                    |ui| {
+                        if busy {
+                            ui.spinner();
+                        }
+                        ui.label(theme::caption(text));
+                    },
+                    |ui| {
+                        let open = update
+                            && theme::pill(
+                                ui,
+                                "Доступно обновление",
+                                theme::ACCENT,
+                                theme::ACCENT_DIM,
+                            )
+                            .interact(egui::Sense::click())
+                            .clicked();
+                        (busy && ui.small_button("Отменить").clicked(), open)
+                    },
+                );
+                if cancel {
                     self.cancel.store(true, Ordering::Relaxed);
                 }
-                if self.update.is_some() && ui.small_button("Доступно обновление").clicked()
-                {
+                if open_update {
                     self.page = 2;
                 }
+                if busy {
+                    ui.add(
+                        egui::ProgressBar::new(self.progress.1.clamp(0., 1.))
+                            .fill(theme::ACCENT)
+                            .animate(true),
+                    );
+                }
             });
-            if self.busy {
-                ui.add(
-                    egui::ProgressBar::new(self.progress.1.clamp(0., 1.))
-                        .fill(ACCENT)
-                        .animate(true),
-                );
-            }
-            ui.add_space(6.);
-        });
+        if self.wizard.is_some_and(|step| step < WizardStep::Install) {
+            egui::TopBottomPanel::bottom("wizard_nav")
+                .frame(
+                    egui::Frame::new()
+                        .fill(theme::BG)
+                        .inner_margin(egui::vec2(XL, L)),
+                )
+                .show(ctx, |ui| {
+                    theme::centered(ui, theme::NARROW_WIDTH, |ui| self.wizard_nav(ui))
+                });
+        }
         if self.wizard.is_none() {
             egui::SidePanel::left("nav")
-                .exact_width(176.)
+                .exact_width(theme::SIDEBAR_WIDTH)
                 .resizable(false)
+                .frame(egui::Frame::new().fill(theme::SURFACE).inner_margin(L))
                 .show(ctx, |ui| {
-                    ui.add_space(20.);
-                    ui.label(RichText::new("SUPA DEV").size(24.).color(ACCENT).strong());
                     ui.label(
-                        RichText::new(format!("v{} · Qwen workspace", env!("CARGO_PKG_VERSION")))
-                            .size(11.)
-                            .color(MUTED),
+                        RichText::new("Supa Dev")
+                            .size(theme::TITLE)
+                            .strong()
+                            .color(theme::ACCENT),
                     );
-                    ui.add_space(28.);
-                    for (index, label) in ["Окружение", "Настройка", "Обновления", "Журнал"]
-                        .iter()
-                        .enumerate()
-                    {
-                        if ui.selectable_label(self.page == index, *label).clicked() {
+                    ui.label(theme::caption(format!(
+                        "Версия {}",
+                        env!("CARGO_PKG_VERSION")
+                    )));
+                    ui.add_space(XL);
+                    for (index, label) in PAGES.iter().enumerate() {
+                        let item = egui::Button::selectable(self.page == index, *label)
+                            .min_size(egui::vec2(ui.available_width(), 0.));
+                        if ui.add(item).clicked() {
                             self.page = index;
                         }
                     }
                 });
         }
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .inner_margin(24)
-                    .fill(Color32::from_rgb(18, 22, 27)),
-            )
+            .frame(egui::Frame::new().fill(theme::BG).inner_margin(XL))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    if let Some(error) = self.error.clone() {
-                        egui::Frame::new()
-                            .fill(Color32::from_rgb(66, 32, 34))
-                            .inner_margin(12)
-                            .corner_radius(8)
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(&error).color(Color32::from_rgb(255, 179, 177)),
-                                );
-                                if ui.small_button("Закрыть сообщение").clicked() {
-                                    self.error = None;
-                                }
-                            });
-                        ui.add_space(8.);
-                    }
-                    if self.wizard.is_some() {
-                        self.wizard_ui(ui);
-                    } else {
-                        match self.page {
-                            0 => self.overview(ui),
-                            1 => self.settings(ui),
-                            2 => self.updates(ui, ctx),
-                            _ => {
-                                ui.label(RichText::new("Журнал").size(30.).strong());
-                                if ui.button("Скопировать журнал").clicked() {
-                                    ctx.copy_text(self.logs.join("\n"));
-                                }
-                                for line in &self.logs {
-                                    ui.label(RichText::new(line).monospace().size(13.));
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let width = if self.wizard.is_some() {
+                            theme::NARROW_WIDTH
+                        } else {
+                            theme::MAX_WIDTH
+                        };
+                        theme::centered(ui, width, |ui| {
+                            self.error_ui(ui);
+                            if self.wizard.is_some() {
+                                self.wizard_ui(ui);
+                            } else {
+                                match self.page {
+                                    0 => self.home(ui),
+                                    1 => self.settings_page(ui),
+                                    2 => self.updates(ui),
+                                    _ => self.log_page(ui),
                                 }
                             }
-                        }
-                    }
-                });
+                        });
+                    });
             });
         self.update_modal(ctx);
         ctx.request_repaint_after(Duration::from_millis(
@@ -851,6 +1167,36 @@ impl eframe::App for App {
             },
         ));
     }
+}
+
+fn gb(bytes: f64) -> String {
+    format!("{:.1} ГБ", bytes / 1e9).replace('.', ",")
+}
+fn disk_text(bytes: f64) -> String {
+    // shortcut: fixed 100 MB headroom over the file size; use the downloader's own figure if it ever reports one.
+    format!(
+        "Скачать {}; свободного места нужно около {}.",
+        gb(bytes),
+        gb(bytes + 1e8)
+    )
+}
+/// Local-model picker entries: id, «title — size», note, and whether the download is pinned by SHA-256.
+fn local_choices() -> Vec<(String, String, String, bool)> {
+    let registry = config::local_models();
+    let models = registry["models"].as_array().into_iter().flatten();
+    models
+        .map(|model| {
+            let pinned = model["sha256"].is_string();
+            let mut note = model["note"].as_str().unwrap_or_default().to_string();
+            if !pinned {
+                note.push_str(" Недоступна: SHA-256 ещё не закреплён.");
+            }
+            let size = gb(model["sizeBytes"].as_f64().unwrap_or_default());
+            let title = model["title"].as_str().unwrap_or_default();
+            let id = model["id"].as_str().unwrap_or_default().to_string();
+            (id, format!("{title} — {size}"), note, pinned)
+        })
+        .collect()
 }
 
 fn run() -> anyhow::Result<()> {
@@ -915,8 +1261,8 @@ fn run() -> anyhow::Result<()> {
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1120., 800.])
-            .with_min_inner_size([940., 680.]),
+            .with_inner_size(theme::WINDOW)
+            .with_min_inner_size(theme::MIN_WINDOW),
         ..Default::default()
     };
     eframe::run_native(
@@ -941,18 +1287,27 @@ fn main() {
 mod ui_tests {
     use super::*;
     fn app() -> App {
+        static HOME: std::sync::Once = std::sync::Once::new();
+        // SAFETY: set once, before any handler under test saves; handlers persist settings
+        // and must never write to the developer's real data directory.
+        HOME.call_once(|| unsafe {
+            std::env::set_var(
+                "SUPA_DEV_HOME",
+                std::env::temp_dir().join("supa-dev-ui-tests"),
+            )
+        });
         App::from_settings(config::Settings::default(), config::Secrets::default())
     }
     #[test]
     fn first_launch_and_missing_key_show_wizard_but_completed_setup_does_not() {
-        assert_eq!(app().wizard, Some(WizardStep::Key));
+        assert_eq!(app().wizard, Some(WizardStep::Mode));
         let settings = config::Settings {
             setup_completed: true,
             ..Default::default()
         };
         assert_eq!(
             App::from_settings(settings.clone(), config::Secrets::default()).wizard,
-            Some(WizardStep::Key)
+            Some(WizardStep::Mode)
         );
         assert!(
             App::from_settings(
@@ -976,8 +1331,107 @@ mod ui_tests {
                 }
             )
             .wizard,
-            Some(WizardStep::Key)
+            Some(WizardStep::Mode)
         );
+    }
+    #[test]
+    fn local_mode_skips_the_cloud_key_in_the_wizard() {
+        let mut app = app();
+        app.wizard = Some(WizardStep::Access);
+        app.advance_wizard();
+        assert_eq!(app.wizard, Some(WizardStep::Access));
+        assert!(app.error.is_some());
+        app.settings.mode = Mode::Local;
+        app.advance_wizard();
+        assert_eq!(app.wizard, Some(WizardStep::Workspace));
+        let local = config::Settings {
+            setup_completed: true,
+            mode: Mode::Local,
+            ..Default::default()
+        };
+        assert!(
+            App::from_settings(local, config::Secrets::default())
+                .wizard
+                .is_none()
+        );
+    }
+    #[test]
+    fn mode_switch_saves_and_queues_configure_only_when_idle() {
+        let mut idle = app();
+        idle.set_mode(Mode::Cloud);
+        assert_eq!(idle.settings.mode, Mode::Cloud);
+        assert_eq!(idle.pending, Some(jobs::Action::Configure));
+        assert!(!idle.mode_note);
+        let mut busy = app();
+        busy.busy = true;
+        busy.set_mode(Mode::Local);
+        assert_eq!(busy.settings.mode, Mode::Local);
+        assert_eq!(busy.pending, None);
+        assert!(busy.mode_note);
+    }
+    #[test]
+    fn unpinned_local_models_cannot_be_chosen() {
+        let registry = config::local_models();
+        let models = registry["models"].as_array().unwrap();
+        let choices = local_choices();
+        assert_eq!(choices.len(), models.len());
+        for (model, (id, _, note, pinned)) in models.iter().zip(&choices) {
+            assert_eq!(model["id"], id.as_str());
+            assert_eq!(*pinned, model["sha256"].is_string());
+            assert!(*pinned || note.contains("SHA-256"));
+        }
+        assert!(choices.iter().any(|choice| choice.3));
+    }
+    #[test]
+    fn every_secret_is_redacted_from_the_log() {
+        let mut app = app();
+        app.secrets = config::Secrets {
+            qwen: "synthetic-qwen".into(),
+            kitani: "synthetic-kitani".into(),
+            custom: "synthetic-custom".into(),
+            hf: "synthetic-hf".into(),
+        };
+        app.log("synthetic-qwen synthetic-kitani synthetic-custom synthetic-hf".into());
+        let line = app.logs.last().unwrap();
+        assert!(
+            app.secrets
+                .all()
+                .iter()
+                .all(|secret| !line.contains(secret))
+        );
+        assert_eq!(line.matches("[ключ скрыт]").count(), 4);
+    }
+    #[test]
+    fn switching_provider_resets_cloud_model_to_its_default() {
+        let providers = config::providers();
+        let mut app = app();
+        app.set_provider("kitani");
+        assert_eq!(
+            app.settings.cloud_model,
+            providers["kitani"]["defaultModel"]
+        );
+        app.settings.cloud_model = "synthetic-model".into();
+        app.set_provider("kitani");
+        assert_eq!(app.settings.cloud_model, "synthetic-model");
+        app.set_provider("qwencloud");
+        assert_eq!(
+            app.settings.cloud_model,
+            providers["qwencloud"]["defaultModel"]
+        );
+    }
+    #[test]
+    fn model_tile_shows_download_progress_moe_split_and_cloud_mode() {
+        let mut app = app();
+        app.status = serde_json::json!({"model": {"state": "downloaded", "title": "M",
+            "cpuExpertLayers": 12, "expertLayers": 40}});
+        let (_, state, lines) = app.tile("model", "");
+        assert_eq!(state, "Скачана, выгружена");
+        assert_eq!(lines, ["M", "Эксперты MoE на CPU: 12 из 40"]);
+        app.busy = true;
+        app.progress = (format!("{MODEL_DOWNLOAD}: 1.0 / 33.1 GB"), 0.42);
+        assert_eq!(app.tile("model", "").1, "Скачивается 42 %");
+        app.settings.mode = Mode::Cloud;
+        assert_eq!(app.tile("lmstudio", "").1, "Не нужна в этом режиме");
     }
     #[test]
     fn failed_or_cancelled_installation_never_completes_wizard() {
