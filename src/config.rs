@@ -75,7 +75,8 @@ impl Default for Settings {
             mode: Mode::Gateway,
             provider: "qwencloud".into(),
             custom_base_url: String::new(),
-            local_model: legacy_local_model(),
+            // New installs start on the main Qwen4 build; legacy files keep the 27B (field default).
+            local_model: "qwen4-35b-a3b-mix33".into(),
             local_context: LOCAL_CONTEXTS[0],
         }
     }
