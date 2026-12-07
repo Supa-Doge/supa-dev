@@ -86,10 +86,7 @@ pub fn recommend(registry: &Value, hardware: &Hardware, context: f64) -> (Option
         .iter()
         .find(|model| need(registry, model, context) <= vram)
     {
-        return (
-            id(model),
-            "целиком помещается в видеопамять — самый быстрый вариант".into(),
-        );
+        return (id(model), "целиком в видеопамяти, быстрее всего".into());
     }
     let spill = models
         .iter()
@@ -97,30 +94,20 @@ pub fn recommend(registry: &Value, hardware: &Hardware, context: f64) -> (Option
         .filter(|model| need(registry, model, context) <= vram + hardware.ram - SYSTEM_RESERVE)
         .min_by(|a, b| need(registry, a, context).total_cmp(&need(registry, b, context)));
     match spill {
-        Some(model) if vram > 0. => (
-            id(model),
-            "часть экспертов MoE останется в оперативной памяти".into(),
-        ),
-        Some(model) => (
-            id(model),
-            "без NVIDIA модель работает на CPU — заметно медленнее".into(),
-        ),
+        Some(model) if vram > 0. => (id(model), "часть экспертов MoE в ОЗУ".into()),
+        Some(model) => (id(model), "без NVIDIA работает на CPU, медленно".into()),
         None => (
             None,
-            "памяти мало для локальных моделей — лучше режим «Облако напрямую»".into(),
+            "Памяти мало для локальных моделей: лучше режим «Облако»".into(),
         ),
     }
 }
-/// «NVIDIA GeForce RTX 4090, 24 ГБ видеопамяти; ОЗУ 64 ГБ».
+/// «NVIDIA GeForce RTX 4090 · 24 ГБ VRAM · ОЗУ 64 ГБ».
 pub fn summary(hardware: &Hardware) -> String {
     let gb = |bytes: f64| format!("{:.0} ГБ", bytes / GIB);
     match &hardware.gpu {
-        Some((name, vram)) => format!(
-            "{name}, {} видеопамяти; ОЗУ {}",
-            gb(*vram),
-            gb(hardware.ram)
-        ),
-        None => format!("Видеокарта NVIDIA не найдена; ОЗУ {}", gb(hardware.ram)),
+        Some((name, vram)) => format!("{name} · {} VRAM · ОЗУ {}", gb(*vram), gb(hardware.ram)),
+        None => format!("NVIDIA не найдена · ОЗУ {}", gb(hardware.ram)),
     }
 }
 

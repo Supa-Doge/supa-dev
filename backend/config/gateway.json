@@ -39,7 +39,7 @@
       "models": ["qwen/qwen4-35b-a3b-uncensored"],
       "secret": "kitani",
       "keyLabel": "Kitani API Key",
-      "hint": "Запросы обрабатывают сторонние узлы децентрализованной сети: код и промпты проекта видят чужие серверы."
+      "hint": "Запросы видят чужие узлы сети: код и промпты проекта уходят на сторонние серверы."
     },
     "custom": {
       "title": "Свой сервер",
@@ -48,7 +48,7 @@
       "models": [],
       "secret": "custom",
       "keyLabel": "API-ключ сервера",
-      "hint": "OpenAI-совместимый сервер, например арендованная GPU с LM Studio или llama-server. Нужен HTTPS либо http://127.0.0.1 через SSH-туннель."
+      "hint": "OpenAI-совместимый API: HTTPS или http://127.0.0.1 через SSH-туннель."
     }
   },
   "localBaseUrl": "http://127.0.0.1:1234/v1",

@@ -23,7 +23,7 @@ impl Mode {
     pub fn title(self) -> &'static str {
         match self {
             Mode::Gateway => "Гейтвей",
-            Mode::Cloud => "Облако напрямую",
+            Mode::Cloud => "Облако",
             Mode::Local => "Локально",
         }
     }

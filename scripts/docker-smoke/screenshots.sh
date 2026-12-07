@@ -2,10 +2,10 @@
 # Usage (inside the supa-dev-smoke image): screenshots.sh <binary> <out_dir> <label>
 # Writes <label>-{fresh,configured,home,settings}-<w>x<h>.png at MIN_WxMIN_H (default 940x680) and 1600x1000.
 # Xvfb has no window manager, so min-size hints are not enforced: pass the build's minimum via MIN_W/MIN_H.
-# SETTINGS_XY is the window-relative click on the sidebar «Настройка» item (v0.1.3 layout); empty skips it.
+# SETTINGS_XY is the window-relative click on the sidebar «НАСТРОЙКИ» item; empty skips it.
 set -euo pipefail
 bin=$(realpath "$1") out=$2 label=$3
-settings_xy=${SETTINGS_XY-60 183}
+settings_xy=${SETTINGS_XY-100 225}
 export DISPLAY=:99
 mkdir -p "$out"
 xdpyinfo >/dev/null 2>&1 || { Xvfb :99 -screen 0 1920x1200x24 >/tmp/xvfb.log 2>&1 & sleep 2; }
