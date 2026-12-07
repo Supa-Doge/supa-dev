@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod bootstrap;
 mod config;
+mod hardware;
 mod jobs;
 mod theme;
 mod updater;
@@ -74,6 +75,8 @@ struct App {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply(&cc.egui_ctx);
+        // nvidia-smi may take a second; the model picker shows a placeholder until it returns.
+        std::thread::spawn(hardware::detect);
         let (settings, secrets) = config::load();
         let mut app = Self::from_settings(settings, secrets);
         if app.wizard.is_none() {
@@ -529,6 +532,15 @@ impl App {
     fn local_model_ui(&mut self, ui: &mut egui::Ui, with_context: bool) {
         let width = theme::field_width(ui);
         let model = self.local_model();
+        let registry = config::local_models();
+        let context = if self.settings.mode == Mode::Local {
+            self.settings.local_context as f64
+        } else {
+            registry["editorContextLength"].as_f64().unwrap_or(16384.)
+        };
+        let advice =
+            hardware::detected().map(|hw| (hw, hardware::recommend(&registry, hw, context)));
+        let recommended = advice.as_ref().and_then(|(_, (id, _))| id.clone());
         egui::ComboBox::from_id_salt("local_model")
             .width(width)
             .truncate()
@@ -539,7 +551,10 @@ impl App {
             )
             .show_ui(ui, |ui| {
                 ui.set_max_width(width);
-                for (id, label, note, pinned) in local_choices() {
+                for (id, mut label, note, pinned) in local_choices() {
+                    if recommended.as_deref() == Some(id.as_str()) {
+                        label.push_str(" · рекомендуется");
+                    }
                     let item = egui::Button::selectable(self.settings.local_model == id, label);
                     if ui.add_enabled(pinned, item).clicked() {
                         self.settings.local_model = id;
@@ -548,6 +563,39 @@ impl App {
                 }
             });
         ui.label(theme::caption(model["note"].as_str().unwrap_or_default()));
+        match &advice {
+            None => {
+                ui.label(theme::caption("Определяем видеокарту и память…"));
+            }
+            Some((hw, (id, reason))) => {
+                let title = |id: &str| {
+                    registry["models"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|m| m["id"] == id)
+                        .and_then(|m| m["title"].as_str())
+                        .unwrap_or(id)
+                        .to_string()
+                };
+                let advice = match id {
+                    Some(id) => format!(
+                        "{}. Рекомендуется {}: {reason}.",
+                        hardware::summary(hw),
+                        title(id)
+                    ),
+                    None => format!("{}: {reason}.", hardware::summary(hw)),
+                };
+                ui.label(theme::caption(advice));
+                let available = hw.gpu.as_ref().map_or(0., |gpu| gpu.1) + hw.ram;
+                if hardware::need(&registry, &model, context) > available {
+                    ui.colored_label(
+                        theme::WARNING,
+                        "Выбранная модель не поместится в память этого компьютера.",
+                    );
+                }
+            }
+        }
         if let Some(size) = model["sizeBytes"].as_f64() {
             ui.label(theme::caption(disk_text(size)));
         }
