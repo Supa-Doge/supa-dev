@@ -187,6 +187,29 @@ class RuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'boom'):
                 manager.sessions(str(project))
 
+    def test_sessions_from_other_qwen_homes_are_imported_without_overwriting(self):
+        plain = Path.home() / '.qwen/projects/c--work/chats/plain-session-1.jsonl'
+        old = runtime.workspace() / '.qwen/gateway/runtime/projects/c--work/chats/cloud-session-1.jsonl'
+        for path, text in ((plain, '{"a":1}\n{"partial'), (old, '{"b":1}\n')):
+            path.parent.mkdir(parents=True)
+            path.write_text(text, encoding='utf-8')
+        old.with_name('cloud-session-1.title.json').write_text('{"displayName":"t"}', encoding='utf-8')
+        chats = runtime.HOME / 'qwen-profile/runtime/projects/c--work/chats'
+        self.assertEqual(manager.import_sessions(), 2)
+        self.assertEqual((chats / plain.name).read_text('utf-8'), '{"a":1}\n')  # unfinished line dropped
+        self.assertTrue((chats / 'cloud-session-1.title.json').is_file())
+        self.assertEqual(manager.import_sessions(), 0)
+        with plain.open('a', encoding='utf-8') as stream:
+            stream.write('":2}\n')  # the original keeps growing: refreshed
+        with (chats / old.name).open('a', encoding='utf-8') as stream:
+            stream.write('{"continued":"in Supa Dev"}\n')
+        with old.open('a', encoding='utf-8') as stream:
+            stream.write('{"b":2}\n{"b":3}\n{"b":4}\n')  # continued in both places: Supa Dev's copy wins
+        self.assertEqual(manager.import_sessions(), 1)
+        self.assertEqual((chats / plain.name).read_text('utf-8'), '{"a":1}\n{"partial":2}\n')
+        self.assertIn('in Supa Dev', (chats / old.name).read_text('utf-8'))
+        self.assertEqual(old.read_text('utf-8').count('\n'), 4)  # original untouched
+
     def test_launch_resumes_only_plain_session_ids(self):
         project = self.home / 'project'
         project.mkdir()

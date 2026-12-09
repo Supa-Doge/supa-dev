@@ -147,12 +147,47 @@ def resume_local():
     status()
     progress('Локальная модель включена. Она загрузится, только когда понадобится.', 1)
 
+def legacy_session_roots():
+    """Qwen runtime dirs outside Supa Dev's profile: plain `qwen` and the qwen-work launcher Supa Dev replaced."""
+    old = runtime.workspace() / '.qwen'
+    return [Path.home() / '.qwen', *(old / mode / 'runtime' for mode in ('gateway', 'cloud', 'local'))]
+
+def import_sessions():
+    """Copy sessions from other Qwen homes so Supa Dev can list and resume them. Originals stay untouched."""
+    target = runtime.HOME / 'qwen-profile/runtime/projects'
+    index_path = runtime.HOME / 'imported-sessions.json'
+    index, copied = runtime.read(index_path), 0
+    for root in legacy_session_roots():
+        for chat in root.glob('projects/*/chats/*.jsonl'):
+            dest = target / chat.parent.parent.name / 'chats' / chat.name
+            source = chat.stat()
+            if dest.exists() and (index.get(str(dest)) != dest.stat().st_size or source.st_size <= dest.stat().st_size):
+                continue  # continued in Supa Dev (never overwrite) or nothing new in the original
+            data = chat.read_bytes()
+            data = data[:data.rfind(b'\n') + 1]  # the original may be mid-write in a running Qwen
+            if not data or (dest.exists() and len(data) <= dest.stat().st_size):
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            temporary = dest.with_name(dest.name + '.tmp')
+            temporary.write_bytes(data)
+            os.utime(temporary, ns=(source.st_atime_ns, source.st_mtime_ns))  # the list orders by last activity
+            os.replace(temporary, dest)
+            title = chat.with_name(chat.stem + '.title.json')
+            if title.is_file():
+                shutil.copyfile(title, dest.with_name(title.name))
+            index[str(dest)] = len(data)
+            copied += 1
+    if copied:
+        runtime.save(index_path, index)
+    return copied
+
 def sessions(project, limit=100):
     """Recent Qwen Code sessions of a project folder, newest first, from Qwen's own listing."""
     folder = Path(project).expanduser().resolve() if project else runtime.workspace()
     if not folder.is_dir():
         emit('sessions', items=[])
         return []
+    import_sessions()
     node, cli = runtime.qwen_programs()
     result = runtime.run([node, cli, 'sessions', 'list', '--json', '--limit', str(limit)], timeout=60, cwd=folder)
     if result.returncode:
