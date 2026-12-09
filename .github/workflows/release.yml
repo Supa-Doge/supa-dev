@@ -86,4 +86,4 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           sha256sum supa-dev-windows-x86_64.exe supa-dev-linux-x86_64 > SHA256SUMS
-          gh release create "$RELEASE_TAG" supa-dev-windows-x86_64.exe supa-dev-linux-x86_64 SHA256SUMS --verify-tag --title "Supa Dev $RELEASE_TAG" --notes 'Новый игровой интерфейс: красно-чёрная палитра, косые плашки, шрифт Russo One. Главный экран собран как хаб: проект и кнопка ЗАПУСК сверху, сессии Qwen как слоты сохранений (ПРОДОЛЖИТЬ), справа РЕЖИМ и СИСТЕМА. Настройки разбиты на блоки 01-04, мастер первого запуска и остальные страницы в том же стиле, текста меньше. Windows x64 / Linux x64 (glibc 2.35+).'
+          gh release create "$RELEASE_TAG" supa-dev-windows-x86_64.exe supa-dev-linux-x86_64 SHA256SUMS --verify-tag --title "Supa Dev $RELEASE_TAG" --notes 'Список ПРОДОЛЖИТЬ теперь показывает и старые сессии: из обычного qwen (~/.qwen) и прежнего qwen-work (рабочая папка/.qwen/gateway, cloud, local). Они копируются в профиль Supa Dev с исходными датами; оригиналы не меняются, а сессия, продолженная в Supa Dev, не перезаписывается. Windows x64 / Linux x64 (glibc 2.35+).'
